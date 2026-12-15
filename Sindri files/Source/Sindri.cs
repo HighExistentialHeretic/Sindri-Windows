@@ -281,6 +281,17 @@ internal sealed partial class SindriWindow : EditorScaledForm, IMessageFilter
         edit.DropDownItems.Add(new ToolStripSeparator());
         var settings = new ToolStripMenuItem("&Settings");
         AddCommand(settings, "&UI", Keys.None, EditInterfaceSettings);
+        var themes = new ToolStripMenuItem("&Themes");
+        foreach (var preset in InterfaceTheme.Presets)
+        {
+            var option = AddCommand(themes, preset.Name, Keys.None, delegate {
+                if (preset == EditorTheme.Current) return;
+                InterfaceTextPreference.Save(InterfaceTextPreference.DefaultPath, preset.DefaultInk, preset);
+                EditorTheme.UseTheme(preset, preset.DefaultInk, this);
+            });
+            themes.DropDownOpening += delegate { option.Checked = preset == EditorTheme.Current; };
+        }
+        settings.DropDownItems.Add(themes);
         AddCommand(settings, "&Display", Keys.None, EditDisplaySettings);
         AddCommand(settings, "&Keyboard Shortcuts", Keys.None, ShowKeyboardShortcuts);
         edit.DropDownItems.Add(settings);
@@ -9476,6 +9487,7 @@ internal sealed class ColorSwapButton : Button
 {
     private readonly Bitmap artwork = LoadArtwork();
     private Bitmap largeArtwork;
+    private bool glassArtwork;
     private bool hovered;
 
     internal ColorSwapButton()
@@ -9496,12 +9508,13 @@ internal sealed class ColorSwapButton : Button
         EditorTheme.PaintInheritedSurface(this, graphics, e.ClipRectangle);
         graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
         Bitmap icon = artwork;
-        if (Width > artwork.Width || Height > artwork.Height)
+        if (EditorTheme.Current.Glass || Width > artwork.Width || Height > artwork.Height)
         {
-            int size = Math.Max(Width, Height);
-            if (largeArtwork == null || largeArtwork.Width != size)
+            int size = Math.Max(72, Math.Max(Width, Height));
+            if (largeArtwork == null || largeArtwork.Width != size || glassArtwork != EditorTheme.Current.Glass)
             {
                 if (largeArtwork != null) largeArtwork.Dispose();
+                glassArtwork = EditorTheme.Current.Glass;
                 largeArtwork = CreateArtwork(size);
             }
             icon = largeArtwork;
@@ -9558,7 +9571,7 @@ internal sealed class ColorSwapButton : Button
             path.AddLines(new[] { new Point(31, 57), new Point(23, 50), new Point(31, 43) });
             graphics.SmoothingMode = SmoothingMode.AntiAlias;
             using (var glow = new Pen(Color.FromArgb(110, 75, 156, 214), 9) { LineJoin = LineJoin.Round, StartCap = LineCap.Round, EndCap = LineCap.Round })
-            using (var stroke = new Pen(Color.FromArgb(205, 239, 255), 3.8f) { LineJoin = LineJoin.Round, StartCap = LineCap.Round, EndCap = LineCap.Round })
+            using (var stroke = new Pen(EditorTheme.Current.Glass ? EditorTheme.Current.DefaultInk : Color.FromArgb(205, 239, 255), 3.8f) { LineJoin = LineJoin.Round, StartCap = LineCap.Round, EndCap = LineCap.Round })
             {
                 graphics.DrawPath(glow, path);
                 graphics.DrawPath(stroke, path);
@@ -15881,6 +15894,9 @@ internal sealed class InterfaceTheme
 {
     internal readonly string Id, Name, Texture;
     internal readonly Color Canvas, Surface, Input, Edge, Hover, Selected, Accent;
+    internal bool Glass { get { return Texture == null; } }
+    internal Color DefaultInk { get { return Glass ? Color.FromArgb(20, 47, 80) : EditorTheme.BlueInk; } }
+    internal Color Neutral { get { return Glass ? Color.FromArgb(43, 53, 65) : EditorTheme.NeutralInk; } }
 
     private InterfaceTheme(string id, string name, string texture, Color canvas, Color surface,
         Color input, Color edge, Color hover, Color selected, Color accent)
@@ -15901,7 +15917,11 @@ internal sealed class InterfaceTheme
         new InterfaceTheme("sindri-slate", "Sindri Slate", "Stone.png",
             Color.FromArgb(25, 27, 30), Color.FromArgb(43, 46, 51),
             Color.FromArgb(33, 36, 41), Color.FromArgb(24, 26, 29),
-            Color.FromArgb(65, 72, 81), Color.FromArgb(57, 78, 99), Color.FromArgb(122, 184, 231))
+            Color.FromArgb(65, 72, 81), Color.FromArgb(57, 78, 99), Color.FromArgb(122, 184, 231)),
+        new InterfaceTheme("frosted-glass", "Frosted Glass", null,
+            Color.FromArgb(176, 202, 228), Color.FromArgb(218, 234, 249),
+            Color.FromArgb(238, 247, 255), Color.FromArgb(155, 184, 212),
+            Color.FromArgb(183, 226, 255), Color.FromArgb(139, 208, 255), Color.FromArgb(0, 100, 198))
     };
 }
 
@@ -15934,7 +15954,7 @@ internal static class InterfaceTextPreference
                 if (lines.Length > 1)
                     theme = Array.Find(InterfaceTheme.Presets, item => item.Id == lines[1].Trim()) ?? theme;
                 string saved = lines.Length == 0 ? "" : lines[0].Trim();
-                if (saved == "neutral") return EditorTheme.NeutralInk;
+                if (saved == "neutral") return theme.Neutral;
                 int rgb;
                 if (saved.Length == 7 && saved[0] == '#' && int.TryParse(saved.Substring(1),
                     System.Globalization.NumberStyles.AllowHexSpecifier, System.Globalization.CultureInfo.InvariantCulture, out rgb))
@@ -15943,7 +15963,7 @@ internal static class InterfaceTextPreference
         }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
-        return EditorTheme.BlueInk;
+        return theme.DefaultInk;
     }
 
     internal static void Save(string path, Color color, InterfaceTheme theme = null)
@@ -15967,7 +15987,7 @@ internal sealed class InterfaceSettingsDialog : StoneDialog
 
     internal Color FontColor
     {
-        get { return tint.SelectedIndex == 1 ? EditorTheme.NeutralInk : tint.SelectedIndex == 2 ? customColor : EditorTheme.BlueInk; }
+        get { return tint.SelectedIndex == 1 ? Theme.Neutral : tint.SelectedIndex == 2 ? customColor : Theme.DefaultInk; }
     }
 
     internal InterfaceSettingsDialog(Color color)
@@ -15984,12 +16004,16 @@ internal sealed class InterfaceSettingsDialog : StoneDialog
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 90));
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 190));
         var label = new Label { Text = "Font color", AutoSize = true, Anchor = AnchorStyles.Left };
-        tint.Items.AddRange(new[] { "Light blue (default)", "Neutral", "Custom" });
+        foreach (var preset in InterfaceTheme.Presets) themes.Items.Add(preset.Name);
+        themes.SelectedIndex = Array.IndexOf(InterfaceTheme.Presets, EditorTheme.Current);
+        tint.Items.AddRange(new[] { "Theme default", "Neutral", "Custom" });
         customColor = color;
-        tint.SelectedIndex = color.ToArgb() == EditorTheme.BlueInk.ToArgb() ? 0 :
-            color.ToArgb() == EditorTheme.NeutralInk.ToArgb() ? 1 : 2;
+        tint.SelectedIndex = color.ToArgb() == Theme.DefaultInk.ToArgb() ? 0 :
+            color.ToArgb() == Theme.Neutral.ToArgb() ? 1 : 2;
         var sample = new Label { Text = "Interface text preview", AutoSize = true, Margin = new Padding(3, 5, 3, 8) };
-        Action update = () => sample.ForeColor = FontColor;
+        sample.Padding = new Padding(9, 6, 9, 6);
+        sample.Dock = DockStyle.Fill;
+        Action update = () => { sample.ForeColor = FontColor; sample.BackColor = Theme.Input; };
         var choose = EditorTheme.Button("Choose color", false);
         choose.Click += delegate
         {
@@ -16004,8 +16028,8 @@ internal sealed class InterfaceSettingsDialog : StoneDialog
         };
         tint.SelectedIndexChanged += delegate { update(); };
         update();
-        foreach (var preset in InterfaceTheme.Presets) themes.Items.Add(preset.Name);
-        themes.SelectedIndex = Array.IndexOf(InterfaceTheme.Presets, EditorTheme.Current);
+        themes.SelectedIndexChanged += delegate { if (themes.SelectedIndex >= 0) { tint.SelectedIndex = 0; update(); } };
+        Shown += delegate { update(); };
         layout.Controls.Add(new Label { Text = "Theme", AutoSize = true, Anchor = AnchorStyles.Left }, 0, 0);
         layout.Controls.Add(themes, 1, 0);
         layout.Controls.Add(label, 0, 1);
@@ -16118,8 +16142,50 @@ internal static class EditorTheme
 
     internal static void UseTheme(InterfaceTheme theme, Color color, Control root)
     {
+        var previous = current;
+        Color oldInk = Ink, oldMuted = Muted;
         current = theme;
-        UseFontColor(color, root);
+        ink = color;
+        if (root == null) return;
+        if (previous != theme)
+        {
+            RefreshSurfaces(root, previous);
+            if (root.IsHandleCreated) UseDarkCaption(root.Handle);
+        }
+        RefreshTextColors(root, oldInk, oldMuted);
+        root.Invalidate(true);
+    }
+
+    private static Color ReplaceTone(Color value, InterfaceTheme old)
+    {
+        if (value == old.Canvas) return Canvas;
+        if (value == old.Surface) return Surface;
+        if (value == old.Input) return Input;
+        if (value == old.Edge) return Edge;
+        if (value == old.Hover) return Hover;
+        if (value == old.Selected) return Selected;
+        if (value == old.Accent) return Accent;
+        return value;
+    }
+
+    private static void RefreshSurfaces(Control control, InterfaceTheme old)
+    {
+        SurfaceStyle style;
+        if (surfaces.TryGetValue(control, out style)) style.Tone = ReplaceTone(style.Tone, old);
+        Color next = ReplaceTone(control.BackColor, old);
+        if (control is NumericUpDown) next = Current.Glass ? Input : Canvas;
+        if (next != control.BackColor) control.BackColor = next;
+        var tree = control as StoneTreeView;
+        if (tree != null) tree.UpdateCheckmarkSize();
+        var button = control as Button;
+        if (button != null && button.FlatStyle == FlatStyle.Flat)
+        {
+            button.FlatAppearance.BorderColor = ReplaceTone(button.FlatAppearance.BorderColor, old);
+            button.FlatAppearance.MouseOverBackColor = ReplaceTone(button.FlatAppearance.MouseOverBackColor, old);
+        }
+        var choice = control as StoneChoiceBox;
+        if (choice != null) choice.RefreshScrollTheme();
+        foreach (Control child in control.Controls) RefreshSurfaces(child, old);
     }
     internal static readonly Color BlueInk = Color.FromArgb(176, 218, 250);
     internal static readonly Color NeutralInk = Color.FromArgb(232, 236, 242);
@@ -16363,6 +16429,17 @@ internal static class EditorTheme
 
         bool hover = button.Enabled && button.ClientRectangle.Contains(button.PointToClient(Control.MousePosition));
         Rectangle bounds = button.ClientRectangle;
+        if (Current.Glass)
+        {
+            PaintInheritedSurface(button, e.Graphics, bounds);
+            bool primary = tone == Selected && button.Enabled;
+            GlassFrame(e.Graphics, bounds, primary, hover, button.Capture && hover);
+            DrawControlCaption(e.Graphics, button.Text, button.Font, Rectangle.Inflate(bounds, -4, 0),
+                primary ? Color.White : button.Enabled ? Ink : Muted, StringAlignment.Center, false);
+            if (button.Focused)
+                ControlPaint.DrawFocusRectangle(e.Graphics, Rectangle.Inflate(bounds, -5, -4), Ink, tone);
+            return;
+        }
         PaintSurface(button, e.Graphics, bounds, hover ? Hover : tone);
         using (var border = new Pen(tone == Selected ? Accent : Hover))
             e.Graphics.DrawRectangle(border, 0, 0, bounds.Width - 1, bounds.Height - 1);
@@ -16393,9 +16470,60 @@ internal static class EditorTheme
         }
     }
 
+    internal static void GlassFrame(Graphics g, Rectangle area, bool primary, bool hover, bool pressed)
+    {
+        var r = Rectangle.Inflate(area, -1, -1);
+        r.Width--; r.Height -= 2;
+        if (r.Width < 4 || r.Height < 4) return;
+        int d = Math.Min(20, Math.Min(r.Width, r.Height) * 2 / 3);
+        Color top = primary ? Color.FromArgb(29, 171, 249) : Color.FromArgb(251, 254, 255);
+        Color bottom = primary ? Color.FromArgb(0, 89, 205) :
+            hover ? Color.FromArgb(146, 219, 255) : Color.FromArgb(194, 216, 238);
+        GraphicsState saved = g.Save();
+        try
+        {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var shape = new GraphicsPath())
+            using (var fill = new LinearGradientBrush(r, pressed ? bottom : top, pressed ? top : bottom, 90f))
+            using (var shadow = new Pen(Color.FromArgb(48, 41, 98, 158), 2f))
+            using (var rim = new Pen(hover ? Color.FromArgb(0, 165, 240) : Color.FromArgb(222, 255, 255, 255)))
+            {
+                shape.AddArc(r.Left, r.Top, d, d, 180, 90);
+                shape.AddArc(r.Right - d, r.Top, d, d, 270, 90);
+                shape.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+                shape.AddArc(r.Left, r.Bottom - d, d, d, 90, 90);
+                shape.CloseFigure();
+                g.TranslateTransform(0, 1);
+                g.DrawPath(shadow, shape);
+                g.TranslateTransform(0, -1);
+                g.FillPath(fill, shape);
+                g.DrawPath(rim, shape);
+            }
+        }
+        finally { g.Restore(saved); }
+    }
+
     internal static void PaintSurface(Control control, Graphics graphics, Rectangle area, Color tone)
     {
         if (area.Width <= 0 || area.Height <= 0) return;
+        if (Current.Glass)
+        {
+            Point origin;
+            Size size;
+            SurfaceGeometry(control, out origin, out size);
+            var window = new Rectangle(-origin.X - 1, -origin.Y - 1, size.Width + 2, size.Height + 2);
+            using (var wash = new LinearGradientBrush(window, tone, tone, 34f))
+            {
+                wash.InterpolationColors = new ColorBlend {
+                    Positions = new[] { 0f, .29f, .56f, .82f, 1f },
+                    Colors = new[] { ControlPaint.Light(tone, .32f), tone,
+                        Color.FromArgb(Math.Min(255, tone.R + 13), Math.Max(0, tone.G - 3), tone.B),
+                        Color.FromArgb(Math.Max(0, tone.R - 10), Math.Min(255, tone.G + 8), tone.B), tone }
+                };
+                graphics.FillRectangle(wash, area);
+            }
+            return;
+        }
         if (stone.Value.Paint(control, graphics, area, tone)) return;
         using (var brush = new SolidBrush(tone)) graphics.FillRectangle(brush, area);
     }
@@ -16458,7 +16586,7 @@ internal static class EditorTheme
 
     internal static void UseDarkCaption(IntPtr window)
     {
-        int enabled = 1;
+        int enabled = Current.Glass ? 0 : 1;
         if (DwmSetWindowAttribute(window, 20, ref enabled, sizeof(int)) != 0)
             DwmSetWindowAttribute(window, 19, ref enabled, sizeof(int));
     }
@@ -16547,7 +16675,8 @@ internal static class EditorTheme
 
         protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
         {
-            e.TextColor = e.Item.Enabled ? Ink : Muted;
+            e.TextColor = Current.Glass && e.Item.Pressed && e.ToolStrip is MenuStrip ? Color.White :
+                e.Item.Enabled ? Ink : Muted;
             base.OnRenderItemText(e);
         }
 
@@ -16779,7 +16908,7 @@ internal sealed class StoneChoiceBox : Panel
         BackColor = EditorTheme.Input;
         EditorTheme.StyleList(list);
         list.ItemHeight = list.Font.Height + 2;
-        list.HandleCreated += delegate { SetWindowTheme(list.Handle, "DarkMode_Explorer", null); };
+        list.HandleCreated += delegate { RefreshScrollTheme(); };
         Height = rows * list.ItemHeight + Padding.Vertical;
         Controls.Add(list);
     }
@@ -16793,6 +16922,11 @@ internal sealed class StoneChoiceBox : Panel
     protected override void OnPaint(PaintEventArgs e)
     {
         SlateFrame.Draw(this, e.Graphics, ClientRectangle, false, EditorTheme.Input, null);
+    }
+
+    internal void RefreshScrollTheme()
+    {
+        if (list.IsHandleCreated) SetWindowTheme(list.Handle, EditorTheme.Current.Glass ? "Explorer" : "DarkMode_Explorer", null);
     }
 
     internal ListBox.ObjectCollection Items { get { return list.Items; } }
@@ -16827,6 +16961,13 @@ internal static class SlateFrame
         Rectangle inset = bounds.Width <= ButtonWidthFor(owner) ? Rectangle.Inflate(bounds, -smallInset, -smallInset) : Inset(owner, bounds);
         if (inset.Width <= 0 || inset.Height <= 0) return;
         int divider = inset.Right - ButtonWidthFor(owner);
+        if (EditorTheme.Current.Glass)
+        {
+            EditorTheme.GlassFrame(graphics, bounds, fill == EditorTheme.Selected, lit || fill == EditorTheme.Hover, false);
+            if (button.HasValue)
+                using (var line = new Pen(EditorTheme.Edge)) graphics.DrawLine(line, divider, inset.Top, divider, inset.Bottom);
+            return;
+        }
         GraphicsState drawing = graphics.Save();
         try
         {
@@ -16901,7 +17042,7 @@ internal sealed class StoneNumericUpDown : UserControl
         SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
         TabStop = false;
         Width = 120;
-        number = new NumericUpDown { BorderStyle = BorderStyle.None, BackColor = EditorTheme.Canvas, ForeColor = EditorTheme.Ink,
+        number = new NumericUpDown { BorderStyle = BorderStyle.None, BackColor = EditorTheme.Current.Glass ? EditorTheme.Input : EditorTheme.Canvas, ForeColor = EditorTheme.Ink,
             Margin = Padding.Empty };
         Controls.Add(number);
         Height = number.PreferredHeight + EditorUiLayout.Pixels(this, 9);
@@ -17170,7 +17311,8 @@ internal static class SlateCheckmark
             graphics.TranslateTransform(bounds.Left, bounds.Top);
             graphics.ScaleTransform(bounds.Width / (float)Size, bounds.Height / (float)Size);
             const int x = 0, y = 0;
-            using (var pen = new Pen(enabled ? Color.FromArgb(176, 222, 250) : EditorTheme.Muted, 1.65f))
+            using (var pen = new Pen(!enabled ? EditorTheme.Muted : EditorTheme.Current.Glass ?
+                (highlighted ? EditorTheme.Ink : Color.White) : Color.FromArgb(176, 222, 250), 1.65f))
             {
                 pen.StartCap = pen.EndCap = LineCap.Round;
                 pen.LineJoin = LineJoin.Round;
@@ -17272,6 +17414,7 @@ internal sealed class StoneTreeView : TreeView
     private const int PrintClientArea = 0x0004;
     private const int ReflectedNotify = 0x204E, CustomDraw = -12;
     private ImageList checkmarks;
+    private InterfaceTheme checkmarkTheme;
     private TreeNode layerDropNode;
     private bool layerDropAbove;
 
@@ -17295,7 +17438,8 @@ internal sealed class StoneTreeView : TreeView
     {
         if (!CheckBoxes || !IsHandleCreated) return;
         int size = EditorUiLayout.Pixels(this, SlateCheckmark.Size);
-        if (checkmarks != null && checkmarks.ImageSize.Width == size) return;
+        if (checkmarks != null && checkmarks.ImageSize.Width == size && checkmarkTheme == EditorTheme.Current) return;
+        checkmarkTheme = EditorTheme.Current;
         var previous = checkmarks;
         checkmarks = new ImageList { ImageSize = new Size(size, size), ColorDepth = ColorDepth.Depth32Bit };
         using (Bitmap uncheckedIcon = SlateCheckmark.Create(this, CheckState.Unchecked, size))
@@ -17491,7 +17635,7 @@ internal sealed class StoneListBox : ListBox
     private void PaintSelectedChoice(Graphics graphics, Rectangle row, string label)
     {
         Color ink = EditorTheme.Ink;
-        Color bright = ControlPaint.Light(ink, 0.32f);
+        Color bright = EditorTheme.Current.Glass ? EditorTheme.Accent : ControlPaint.Light(ink, 0.32f);
         Rectangle bounds = Rectangle.Inflate(row, -4, 0);
         const TextFormatFlags flags = TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis |
             TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine;
@@ -17690,7 +17834,9 @@ internal sealed class EditorTabs : TabControl
     {
         bool selected = index == SelectedIndex;
         EditorTheme.PaintSurface(this, graphics, bounds, selected ? EditorTheme.Surface : EditorTheme.Input);
-        if (selected)
+        if (EditorTheme.Current.Glass)
+            EditorTheme.GlassFrame(graphics, Rectangle.Inflate(bounds, -1, -1), selected, false, false);
+        else if (selected)
             using (var accent = new SolidBrush(EditorTheme.Accent))
                 graphics.FillRectangle(accent, bounds.X, bounds.Bottom - 2, bounds.Width, 2);
         Rectangle label = Rectangle.Inflate(bounds, -5, 0);
@@ -17701,7 +17847,7 @@ internal sealed class EditorTabs : TabControl
             DrawCloseButton(graphics, button, TabPages[index], selected);
         }
         TextRenderer.DrawText(graphics, TabPages[index].Text, Font, label,
-            selected ? EditorTheme.Ink : EditorTheme.Muted,
+            selected ? (EditorTheme.Current.Glass ? Color.White : EditorTheme.Ink) : EditorTheme.Muted,
             TextFormatFlags.VerticalCenter | TextFormatFlags.HorizontalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
         if (Focused && selected)
             ControlPaint.DrawFocusRectangle(graphics, Rectangle.Inflate(bounds, -3, -3), EditorTheme.Muted, EditorTheme.Surface);
@@ -17715,7 +17861,8 @@ internal sealed class EditorTabs : TabControl
 
         int x = bounds.Left + bounds.Width / 2, y = bounds.Top + bounds.Height / 2;
         int arm = EditorUiLayout.Pixels(this, 3);
-        using (var pen = new Pen(selected || highlighted ? EditorTheme.Ink : EditorTheme.Muted, 1.4f * EditorUiLayout.ScaleOf(this)))
+        using (var pen = new Pen(selected && !highlighted && EditorTheme.Current.Glass ? Color.White :
+            selected || highlighted ? EditorTheme.Ink : EditorTheme.Muted, 1.4f * EditorUiLayout.ScaleOf(this)))
         {
             graphics.DrawLine(pen, x - arm, y - arm, x + arm, y + arm);
             graphics.DrawLine(pen, x - arm, y + arm, x + arm, y - arm);
@@ -17729,6 +17876,7 @@ internal sealed partial class SindriWindow
     {
         private float artworkScale = 1f;
         private Color artworkColor = EditorTheme.Ink;
+        private bool glass = EditorTheme.Current.Glass;
         internal ToolArtworkButton(string caption, Bitmap artwork) : base(caption, artwork) { }
 
         internal void RefreshArtworkColor() { ScaleArtwork(artworkScale); }
@@ -17736,7 +17884,8 @@ internal sealed partial class SindriWindow
         internal void ScaleArtwork(float factor)
         {
             Color tint = EditorTheme.Ink;
-            if (artworkScale == factor && artworkColor == tint) return;
+            if (artworkScale == factor && artworkColor == tint && glass == EditorTheme.Current.Glass) return;
+            glass = EditorTheme.Current.Glass;
             Bitmap next = EditorGlyph.Create((CanvasTool)Tag, factor);
             Image previous = Image;
             Image = next;
@@ -17837,6 +17986,7 @@ internal sealed partial class SindriWindow
         internal static Bitmap Create(CanvasTool tool, float factor = 1f)
         {
             int width = Math.Max(1, (int)Math.Round(39 * factor)), height = Math.Max(1, (int)Math.Round(36 * factor));
+            if (EditorTheme.Current.Glass) return DrawVector(tool, width, height);
             if (tool == CanvasTool.Smudge || tool == CanvasTool.Slice || tool == CanvasTool.Crop) return DrawVector(tool, width, height, BlankToolTile.Value);
             Bitmap sheet = Artwork.Value;
             int index = ArtworkIndex(tool);
