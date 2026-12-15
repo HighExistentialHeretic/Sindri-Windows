@@ -1,5 +1,5 @@
-Sindri.exe binary
-Sindri.ico binary
-fonts/** -text
-native/** -text
-webp/** -text
+.github export-ignore
+.gitattributes export-ignore
+README.md export-ignore
+"Compile and Run.cmd" -text
+"Sindri files/**" -text

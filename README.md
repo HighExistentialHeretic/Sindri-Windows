@@ -1,11 +1,10 @@
 # Sindri for Windows x64
 
-**[Download the portable app](https://github.com/HighExistentialHeretic/Sindri-Windows/releases/latest/download/Sindri-develop-win-x64.zip)**
+**[Download Sindri for Windows](https://github.com/HighExistentialHeretic/Sindri-Windows/releases/latest/download/Sindri-Windows.zip)**
 
 1. Choose **Extract All** and select a new folder.
-2. Open the extracted folder and double-click **Sindri.exe**. Windows may show it as **Sindri** with type **Application**.
-3. Keep the fonts, native and webp folders beside the executable.
+2. Double-click **Compile and Run.cmd**. Sindri builds and opens automatically.
 
-No installer, Git or GitHub account is required. Use **Update** in Sindri for future versions.
+Keep **Sindri files** beside the command. It contains the source, resources and a ready-to-run **Sindri.exe**. Close Sindri before rebuilding.
 
-GitHub’s **Code → Download ZIP** also includes the app. Open the inner **Sindri-Windows-main** folder after extraction.
+Requires 64-bit Windows with .NET Framework 4.8. No GitHub account, Visual Studio or Git is needed. Use **Update** for future versions.
