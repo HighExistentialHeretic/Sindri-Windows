@@ -1,0 +1,34 @@
+name: Publish Windows download
+on:
+  push:
+    branches: ['packages/*']
+permissions:
+  contents: write
+concurrency:
+  group: windows-download
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Verify and publish the Windows package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          build=${GITHUB_REF_NAME#packages/}
+          [[ $build =~ ^[1-9][0-9]*$ ]]
+          file=Sindri-develop-win-x64.zip
+          unzip -tq "$file"
+          digest=$(sha256sum "$file" | cut -d' ' -f1)
+          echo "$build $digest" > Sindri-version.txt
+          latest=$(gh release list --exclude-drafts --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName // ""')
+          if [[ -z "$latest" || "$build" -gt "${latest#build-}" ]]; then
+            gh release create "build-$build" --target main --latest --title "Sindri for Windows x64 · Build $build" --notes "Extract the complete ZIP into a new folder and run Sindri.exe. Use Update in the app for future versions." "$file" Sindri-version.txt
+            test "$(gh release view "build-$build" --json assets --jq '.assets[] | select(.name=="Sindri-develop-win-x64.zip") | .digest')" = "sha256:$digest"
+          fi
+          gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$GITHUB_REF_NAME"
