@@ -15466,6 +15466,9 @@ internal static class DisplayScalePreference
 internal sealed class CenteredUpdateMenuStrip : MenuStrip
 {
     private ToolStripItem update, previous;
+    private readonly ToolStripLabel counter = new ToolStripLabel("#1") {
+        Name = "UpdateNumber", ToolTipText = "Installed update", AccessibleName = "Installed update number"
+    };
 
     internal CenteredUpdateMenuStrip()
     {
@@ -15478,13 +15481,14 @@ internal sealed class CenteredUpdateMenuStrip : MenuStrip
         previous = Items[Items.Count - 1];
         update = button;
         Items.Add(button);
+        Items.Add(counter);
     }
 
     private bool NeedsUpdateRow(int width)
     {
         int menuRight = Padding.Left;
         foreach (ToolStripItem item in Items)
-            if (item != update && item.Available)
+            if (item != update && item != counter && item.Available)
                 menuRight += item.GetPreferredSize(Size.Empty).Width + item.Margin.Horizontal;
         return (width - update.GetPreferredSize(Size.Empty).Width) / 2 <
             menuRight + EditorUiLayout.Pixels(this, 8);
@@ -15509,8 +15513,10 @@ internal sealed class CenteredUpdateMenuStrip : MenuStrip
     {
         SetUpdateRow(ClientSize.Width);
         base.OnLayout(e);
-        if (update == null) return;
+        if (update == null || counter.Owner != this || update.Owner != this) return;
         SetItemLocation(update, new Point((ClientSize.Width - update.Width) / 2, update.Bounds.Y));
+        SetItemLocation(counter, new Point(update.Bounds.Right + EditorUiLayout.Pixels(this, 6),
+            update.Bounds.Top + (update.Height - counter.Height) / 2));
     }
 }
 
