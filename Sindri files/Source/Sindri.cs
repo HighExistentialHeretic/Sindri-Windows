@@ -15466,7 +15466,7 @@ internal static class DisplayScalePreference
 internal sealed class CenteredUpdateMenuStrip : MenuStrip
 {
     private ToolStripItem update, previous;
-    private readonly ToolStripLabel counter = new ToolStripLabel("#1") {
+    private readonly ToolStripLabel counter = new ToolStripLabel("#2") {
         Name = "UpdateNumber", ToolTipText = "Installed update", AccessibleName = "Installed update number"
     };
 
