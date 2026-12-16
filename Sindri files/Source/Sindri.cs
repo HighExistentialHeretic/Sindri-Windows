@@ -307,7 +307,7 @@ internal sealed partial class SindriWindow : EditorScaledForm, IMessageFilter
             if (e.Item is ToolStripMenuItem) e.Item.Padding = new Padding(6, 1, 6, 1);
         };
         foreach (ToolStripMenuItem item in menu.Items) item.Padding = new Padding(6, 1, 6, 1);
-        var update = new ToolStripMenuItem("Update") { Padding = new Padding(6, 1, 6, 1),
+        var update = new ToolStripMenuItem("Update") { Padding = new Padding(17, 4, 17, 4),
             ToolTipText = "Check GitHub, update, and reopen Sindri" };
         update.Click += delegate { RequestUpdate(); };
         menu.AddUpdateButton(update);
@@ -646,7 +646,7 @@ internal sealed partial class SindriWindow : EditorScaledForm, IMessageFilter
                 bitmap = null;
             }
             if (raster == bitmap) bitmap = null;
-            InsertLayer(layer);
+            InsertLayer(layer, "Import image");
         }
         finally { if (bitmap != null) bitmap.Dispose(); }
     }
@@ -7654,7 +7654,7 @@ internal sealed partial class SindriWindow
             using (Bitmap source = ImageFiles.Open(dialog.FileName))
             {
                 Bitmap raster = source.Size == canvasSize ? LayerCompositor.Clone(source) : CanvasPixels.Resize(source, canvasSize, Point.Empty);
-                InsertLayer(new EditorLayer(Path.GetFileNameWithoutExtension(dialog.FileName)) { Raster = raster });
+                InsertLayer(new EditorLayer(Path.GetFileNameWithoutExtension(dialog.FileName)) { Raster = raster }, "Import image");
             }
         }
     }
@@ -11032,6 +11032,189 @@ internal sealed partial class SindriWindow
 
 internal sealed class DocumentHistory : IDisposable
 {
+    // Recovery can still be writing a snapshot after its document closes.
+    // Each displaced tile keeps its delete-on-close backing stream alive.
+    internal sealed class Tile
+    {
+        private byte[] data;
+        private FileStream file;
+        private long offset;
+        internal readonly int Length;
+        internal Tile(byte[] bytes) { data = bytes; Length = bytes.Length; }
+
+        internal void Spill(FileStream stream)
+        {
+            lock (this)
+            lock (stream)
+            {
+                offset = stream.Seek(0, SeekOrigin.End);
+                stream.Write(data, 0, Length);
+                file = stream;
+                data = null;
+            }
+        }
+
+        internal byte[] Read()
+        {
+            lock (this)
+            {
+                if (data != null) return data;
+                var result = new byte[Length];
+                lock (file)
+                {
+                    file.Position = offset;
+                    for (int n = 0; n < Length;)
+                    {
+                        int read = file.Read(result, n, Length - n);
+                        if (read == 0) throw new EndOfStreamException();
+                        n += read;
+                    }
+                }
+                return result;
+            }
+        }
+    }
+
+    // History owns immutable pixel blocks. Rendering still gets ordinary independent bitmaps.
+    internal sealed class PixelPlane
+    {
+        internal readonly Size Size;
+        internal readonly float DpiX, DpiY;
+        internal readonly Tile[] Tiles;
+        private const int Edge = 128;
+        private static readonly byte[] Blank = new byte[Edge * Edge * 4];
+
+        [DllImport("msvcrt.dll", CallingConvention = CallingConvention.Cdecl)]
+        private static extern int memcmp(byte[] left, byte[] right, UIntPtr length);
+
+        internal PixelPlane(Size size, float dpiX, float dpiY)
+        {
+            Size = size; DpiX = dpiX; DpiY = dpiY;
+            Tiles = new Tile[((size.Width + Edge - 1) / Edge) * ((size.Height + Edge - 1) / Edge)];
+        }
+
+        internal int TileBytes(int index)
+        {
+            int columns = (Size.Width + Edge - 1) / Edge;
+            return 4 * Math.Min(Edge, Size.Width - index % columns * Edge) *
+                Math.Min(Edge, Size.Height - index / columns * Edge);
+        }
+
+        internal PixelPlane(Bitmap source, PixelPlane previous)
+            : this(source.Size, source.HorizontalResolution, source.VerticalResolution)
+        {
+            Transfer(source, true, previous != null && previous.Size == Size ? previous : null);
+        }
+
+        internal Bitmap Restore()
+        {
+            var result = new Bitmap(Size.Width, Size.Height, PixelFormat.Format32bppArgb);
+            try
+            {
+                if (DpiX > 0 && DpiY > 0) result.SetResolution(DpiX, DpiY);
+                Transfer(result, false, null);
+                return result;
+            }
+            catch { result.Dispose(); throw; }
+        }
+
+        private void Transfer(Bitmap bitmap, bool capture, PixelPlane previous)
+        {
+            var data = bitmap.LockBits(new Rectangle(Point.Empty, Size),
+                capture ? ImageLockMode.ReadOnly : ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+            try
+            {
+                int columns = (Size.Width + Edge - 1) / Edge;
+                PixelWork.Blocks(Edge * Edge, Tiles.Length, (first, last) =>
+                {
+                    byte[] scratch = null;
+                    for (int i = first; i < last; i++)
+                    {
+                        int x = i % columns * Edge, y = i / columns * Edge;
+                        int stride = Math.Min(Edge, Size.Width - x) * 4;
+                        int rows = Math.Min(Edge, Size.Height - y);
+                        int length = rows * stride;
+                        if (capture && (scratch == null || scratch.Length < length)) scratch = new byte[Edge * Edge * 4];
+                        byte[] bytes = capture ? scratch : Tiles[i] == null ? Blank : Tiles[i].Read();
+                        for (int j = 0; j < rows; j++)
+                        {
+                            IntPtr row = IntPtr.Add(data.Scan0, (y + j) * data.Stride + x * 4);
+                            if (capture) Marshal.Copy(row, bytes, j * stride, stride);
+                            else Marshal.Copy(bytes, j * stride, row, stride);
+                        }
+                        if (!capture) continue;
+                        Tile old = previous == null ? null : previous.Tiles[i];
+                        if (memcmp(bytes, old == null ? Blank : old.Read(), (UIntPtr)length) == 0) Tiles[i] = old;
+                        else if (old == null || memcmp(bytes, Blank, (UIntPtr)length) != 0)
+                        {
+                            if (bytes.Length != length) Array.Resize(ref bytes, length);
+                            Tiles[i] = new Tile(bytes);
+                            scratch = null;
+                        }
+                    }
+                }, pixelsPerWorker: 262144);
+            }
+            finally { bitmap.UnlockBits(data); }
+        }
+    }
+
+    internal sealed class PackedState
+    {
+        internal readonly byte[] Description;
+        internal readonly List<PixelPlane> Planes = new List<PixelPlane>();
+        private readonly System.Runtime.CompilerServices.ConditionalWeakTable<Bitmap, Source> sources =
+            new System.Runtime.CompilerServices.ConditionalWeakTable<Bitmap, Source>();
+        private sealed class Source { internal long Stamp; internal PixelPlane Plane; }
+
+        internal PackedState(byte[] description) { Description = description; }
+
+        internal PackedState(List<EditorLayer> layers, PackedState previous, DocumentHistory owner)
+        {
+            using (var buffer = new MemoryStream())
+            using (var writer = new BinaryWriter(buffer))
+            {
+                LayerProject.WriteLayers(writer, layers, (output, bitmap) =>
+                {
+                    Source old = null;
+                    if (previous != null) previous.sources.TryGetValue(bitmap, out old);
+                    long stamp = BitmapRevision.Read(bitmap);
+                    PixelPlane prior = old != null ? old.Plane :
+                        previous != null && Planes.Count < previous.Planes.Count ? previous.Planes[Planes.Count] : null;
+                    PixelPlane plane = old != null && old.Stamp == stamp ? prior : new PixelPlane(bitmap, prior);
+                    if (plane != prior)
+                        for (int i = 0; i < plane.Tiles.Length; i++)
+                            if (plane.Tiles[i] != null && (prior == null || prior.Size != plane.Size || plane.Tiles[i] != prior.Tiles[i]))
+                                owner.Track(plane.Tiles[i]);
+                    Planes.Add(plane);
+                    sources.GetValue(bitmap, key => new Source { Stamp = stamp, Plane = plane });
+                });
+                Description = buffer.ToArray();
+            }
+        }
+
+        internal List<EditorLayer> Restore(Size size)
+        {
+            var layers = new List<EditorLayer>();
+            try
+            {
+                using (var reader = new BinaryReader(new MemoryStream(Description)))
+                {
+                    int remaining = 10000, index = 0;
+                    LayerProject.ReadLayers(reader, size, layers, null, ref remaining, 0, (input, dimensions) =>
+                    {
+                        if (index >= Planes.Count || Planes[index].Size != dimensions)
+                            throw new InvalidDataException("Invalid history pixels.");
+                        return Planes[index++].Restore();
+                    });
+                    if (index != Planes.Count || reader.BaseStream.Position != Description.Length)
+                        throw new InvalidDataException("Invalid history layers.");
+                }
+                return layers;
+            }
+            catch { foreach (var layer in layers) layer.Dispose(); throw; }
+        }
+    }
+
     internal sealed class LayerState : IDisposable
     {
         internal readonly System.Collections.Generic.List<EditorLayer> Layers = new System.Collections.Generic.List<EditorLayer>();
@@ -11051,7 +11234,18 @@ internal sealed class DocumentHistory : IDisposable
             catch { Dispose(); throw; }
         }
 
-        internal System.Collections.Generic.IEnumerable<ImmutablePlane> Planes { get { return planes.Values; } }
+        internal readonly PackedState Packed;
+
+        internal LayerState(PackedState packed, Size size, long revision)
+        {
+            Packed = packed; Size = size; Revision = revision;
+        }
+
+        internal void ClearRenderCache()
+        {
+            foreach (ImmutablePlane plane in planes.Values) plane.Dispose();
+            planes.Clear();
+        }
 
         private EditorLayer CaptureLayer(EditorLayer layer, LayerState previous, EditorLayer parent)
         {
@@ -11085,8 +11279,18 @@ internal sealed class DocumentHistory : IDisposable
             ImmutablePlane saved;
             if (planes.TryGetValue(bitmap, out saved)) return saved.Bitmap;
             long stamp = BitmapRevision.Read(bitmap);
-            saved = previous != null && previous.planes.TryGetValue(bitmap, out saved) && saved.Stamp == stamp
-                ? saved.Share() : new ImmutablePlane(bitmap, stamp);
+            if (previous != null && previous.planes.TryGetValue(bitmap, out saved) && saved.Stamp == stamp)
+                saved.Share();
+            else
+            {
+                saved = new ImmutablePlane(bitmap, stamp);
+                if (previous != null && previous.Packed != null)
+                {
+                    ImmutablePlane stale;
+                    if (previous.planes.TryGetValue(bitmap, out stale)) stale.Dispose();
+                    previous.planes[bitmap] = saved.Share();
+                }
+            }
             planes.Add(bitmap, saved);
             return saved.Bitmap;
         }
@@ -11099,6 +11303,7 @@ internal sealed class DocumentHistory : IDisposable
 
         internal System.Collections.Generic.List<EditorLayer> CreateEditableCopy()
         {
+            if (Packed != null) return Packed.Restore(Size);
             var result = new System.Collections.Generic.List<EditorLayer>();
             try
             {
@@ -11136,7 +11341,36 @@ internal sealed class DocumentHistory : IDisposable
 
     private readonly System.Collections.Generic.List<Entry> entries = new System.Collections.Generic.List<Entry>();
     private const long Budget = 192L * 1024 * 1024;
-    internal const int MaximumEntries = 41;
+    private readonly Queue<KeyValuePair<WeakReference, int>> resident = new Queue<KeyValuePair<WeakReference, int>>();
+    private readonly long budget;
+    private long residentBytes;
+    private FileStream spool;
+
+    internal DocumentHistory(long memoryBudget = Budget) { budget = memoryBudget; }
+
+    internal void Track(Tile tile)
+    {
+        resident.Enqueue(new KeyValuePair<WeakReference, int>(new WeakReference(tile), tile.Length));
+        residentBytes += tile.Length;
+        while (residentBytes > budget && resident.Count > 0)
+        {
+            var oldest = resident.Peek().Key.Target as Tile;
+            if (oldest != null)
+            {
+                try
+                {
+                    if (spool == null || spool.Length >= 64L * 1024 * 1024)
+                        spool = new FileStream(Path.Combine(Path.GetTempPath(), "sindri-" + Guid.NewGuid().ToString("N") + ".undo"),
+                            FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 4096,
+                            FileOptions.DeleteOnClose | FileOptions.RandomAccess);
+                    oldest.Spill(spool);
+                }
+                catch (IOException) { break; }
+                catch (UnauthorizedAccessException) { break; }
+            }
+            residentBytes -= resident.Dequeue().Value;
+        }
+    }
     internal long Generation { get; private set; }
     internal int Index { get; private set; }
     internal int Count { get { return entries.Count; } }
@@ -11147,7 +11381,10 @@ internal sealed class DocumentHistory : IDisposable
         PixelSelection selection, int active, bool editMask, bool pixelsChanged,
         Rectangle[] slices = null, int selectedSlice = -1, int[] verticalGuides = null, int[] horizontalGuides = null)
     {
-        LayerState content = pixelsChanged || Current == null ? new LayerState(layers, size, revision, Current == null ? null : Current.Content) : Current.Content.Share();
+        LayerState content = pixelsChanged || Current == null
+            ? new LayerState(new PackedState(layers, Current == null ? null : Current.Content.Packed, this), size, revision)
+            : Current.Content.Share();
+        if (Current != null && Current.Content != content) Current.Content.ClearRenderCache();
         if (slices == null && Current != null)
         {
             slices = Current.Slices;
@@ -11164,20 +11401,13 @@ internal sealed class DocumentHistory : IDisposable
             VerticalGuides = verticalGuides, HorizontalGuides = horizontalGuides });
         Generation++;
         Index = entries.Count - 1;
-        int firstBucket = entries.FindIndex(1, entry => entry.Name == "Bucket");
-        while (entries.Count > 2 && (entries.Count > MaximumEntries || Memory() > Budget))
-        {
-            // Keep the starting state and the first fill's before-and-after states.
-            int oldest = 1;
-            if (firstBucket == 1 || firstBucket == 2) oldest = firstBucket + 1;
-            if (oldest >= Index) break;
-            Remove(oldest);
-            if (oldest < firstBucket) firstBucket--;
-            Index--;
-        }
     }
 
-    internal void MoveTo(int index) { Index = index; }
+    internal void MoveTo(int index)
+    {
+        if (Current != null && Current.Content != entries[index].Content) Current.Content.ClearRenderCache();
+        Index = index;
+    }
 
     internal Entry[] ShareEntries()
     {
@@ -11192,22 +11422,6 @@ internal sealed class DocumentHistory : IDisposable
     {
         entries[index].Content.Dispose();
         entries.RemoveAt(index);
-    }
-
-    private long Memory()
-    {
-        long total = 0;
-        var states = new System.Collections.Generic.HashSet<LayerState>();
-        var planes = new System.Collections.Generic.HashSet<ImmutablePlane>();
-        var selections = new System.Collections.Generic.HashSet<PixelSelection>();
-        foreach (Entry entry in entries)
-        {
-            if (states.Add(entry.Content))
-                foreach (ImmutablePlane plane in entry.Content.Planes)
-                    if (planes.Add(plane)) total += plane.Bytes;
-            if (entry.Selection != null && selections.Add(entry.Selection)) total += entry.Selection.Coverage.Length;
-        }
-        return total;
     }
 
     public void Dispose() { while (entries.Count != 0) Remove(entries.Count - 1); }
@@ -11299,7 +11513,8 @@ internal static class WorkspaceCheckpoint
     private const string Signature = "SindriWorkspace1";
     private const string LegacyHistorySignature = "SindriWorkspaceHistory1";
     private const string SliceHistorySignature = "SindriWorkspaceHistory2";
-    private const string HistorySignature = "SindriWorkspaceHistory3";
+    private const string GuideHistorySignature = "SindriWorkspaceHistory3";
+    private const string HistorySignature = "SindriWorkspaceHistory4";
 
     internal static bool IsId(string value)
     {
@@ -11428,7 +11643,8 @@ internal static class WorkspaceCheckpoint
                 {
                     writer.Write(HistorySignature);
                     var states = new Dictionary<DocumentHistory.LayerState, int>();
-                    var planes = new Dictionary<Bitmap, int>();
+                    var planes = new Dictionary<DocumentHistory.PixelPlane, int>();
+                    var tiles = new Dictionary<DocumentHistory.Tile, int>();
                     var selections = new Dictionary<PixelSelection, int>();
                     var slices = new Dictionary<Rectangle[], int>();
                     writer.Write(tab.Entries.Length);
@@ -11439,10 +11655,15 @@ internal static class WorkspaceCheckpoint
                         {
                             Size size = entry.Content.Size;
                             writer.Write(size.Width); writer.Write(size.Height); writer.Write(entry.Content.Revision);
-                            LayerProject.WriteLayers(writer, entry.Content.Layers, (output, plane) =>
+                            var packed = entry.Content.Packed;
+                            writer.Write(packed.Description.Length);
+                            writer.Write(packed.Description);
+                            writer.Write(packed.Planes.Count);
+                            foreach (var plane in packed.Planes)
                             {
-                                if (WriteReference(output, planes, plane)) WritePlane(output, plane);
-                            });
+                                if (!WriteReference(writer, planes, plane)) continue;
+                                WritePlane(writer, plane, tiles);
+                            }
                         }
                         WriteSelection(writer, selections, entry.Selection);
                         writer.Write(entry.SelectedSlice);
@@ -11496,10 +11717,58 @@ internal static class WorkspaceCheckpoint
         writer.Write(selection.Width); writer.Write(selection.Height); writer.Write(selection.Coverage);
     }
 
+    internal static void WritePlane(BinaryWriter writer, DocumentHistory.PixelPlane plane, Dictionary<DocumentHistory.Tile, int> tiles)
+    {
+        writer.Write(plane.Size.Width); writer.Write(plane.Size.Height);
+        writer.Write(plane.DpiX); writer.Write(plane.DpiY);
+        foreach (var tile in plane.Tiles)
+        {
+            if (tile == null) writer.Write(-1);
+            else if (WriteReference(writer, tiles, tile)) writer.Write(tile.Read());
+        }
+    }
+
+    private static DocumentHistory.PackedState ReadPacked(BinaryReader reader,
+        List<DocumentHistory.PixelPlane> known, List<DocumentHistory.Tile> tiles, DocumentHistory history)
+    {
+        var packed = new DocumentHistory.PackedState(ReadExact(reader, ReadCount(reader, 128 * 1024 * 1024)));
+        int count = ReadCount(reader, 40000);
+        for (int p = 0; p < count; p++)
+        {
+            int id = ReadCount(reader, known.Count);
+            if (id == known.Count)
+            {
+                var size = new Size(reader.ReadInt32(), reader.ReadInt32());
+                RasterTransform.Validate(size);
+                var plane = new DocumentHistory.PixelPlane(size, reader.ReadSingle(), reader.ReadSingle());
+                for (int i = 0; i < plane.Tiles.Length; i++)
+                {
+                    int tile = reader.ReadInt32();
+                    if (tile == -1) continue;
+                    if (tile < 0 || tile > tiles.Count) throw new InvalidDataException("Invalid history tile.");
+                    int bytes = plane.TileBytes(i);
+                    if (tile == tiles.Count)
+                    {
+                        var block = new DocumentHistory.Tile(ReadExact(reader, bytes));
+                        history.Track(block);
+                        tiles.Add(block);
+                    }
+                    if (tiles[tile].Length != bytes) throw new InvalidDataException("Invalid history tile size.");
+                    plane.Tiles[i] = tiles[tile];
+                }
+                known.Add(plane);
+            }
+            packed.Planes.Add(known[id]);
+        }
+        return packed;
+    }
+
     private static void ReadHistory(string path, WorkspaceTab tab)
     {
         tab.History = new DocumentHistory();
         var states = new List<DocumentHistory.LayerState>();
+        var packedPlanes = new List<DocumentHistory.PixelPlane>();
+        var tiles = new List<DocumentHistory.Tile>();
         var planes = new List<Bitmap>();
         var selections = new List<PixelSelection>();
         var slices = new List<Rectangle[]>();
@@ -11510,9 +11779,10 @@ internal static class WorkspaceCheckpoint
             using (var reader = new BinaryReader(zip))
             {
                 string signature = reader.ReadString();
-                if (signature != HistorySignature && signature != SliceHistorySignature && signature != LegacyHistorySignature)
+                if (signature != HistorySignature && signature != GuideHistorySignature &&
+                    signature != SliceHistorySignature && signature != LegacyHistorySignature)
                     throw new InvalidDataException("Unrecognized Sindri history.");
-                int count = ReadCount(reader, DocumentHistory.MaximumEntries);
+                int count = ReadCount(reader, int.MaxValue);
                 if (tab.Index < 0 || tab.Index >= count) throw new InvalidDataException("Invalid history cursor.");
                 for (int n = 0; n < count; n++)
                 {
@@ -11523,19 +11793,25 @@ internal static class WorkspaceCheckpoint
                         var size = new Size(reader.ReadInt32(), reader.ReadInt32());
                         RasterTransform.Validate(size);
                         long revision = reader.ReadInt64();
-                        var layers = new List<EditorLayer>();
-                        try
+                        if (signature == HistorySignature)
+                            states.Add(new DocumentHistory.LayerState(ReadPacked(reader, packedPlanes, tiles, tab.History), size, revision));
+                        else
                         {
-                            int remaining = 10000;
-                            LayerProject.ReadLayers(reader, size, layers, null, ref remaining, 0,
-                                (input, dimensions) => ReadPlaneReference(input, dimensions, planes));
-                            states.Add(new DocumentHistory.LayerState(layers, size, revision, states.Count == 0 ? null : states[states.Count - 1]));
-                        }
-                        finally
-                        {
-                            // Planes are shared by all decoded trees and are released separately.
-                            foreach (EditorLayer layer in LayerCompositor.Enumerate(layers))
-                                if (layer.Text != null) layer.Text.Dispose();
+                            var layers = new List<EditorLayer>();
+                            try
+                            {
+                                int remaining = 10000;
+                                LayerProject.ReadLayers(reader, size, layers, null, ref remaining, 0,
+                                    (input, dimensions) => ReadPlaneReference(input, dimensions, planes));
+                                var previous = states.Count == 0 ? null : states[states.Count - 1].Packed;
+                                states.Add(new DocumentHistory.LayerState(new DocumentHistory.PackedState(layers, previous, tab.History), size, revision));
+                            }
+                            finally
+                            {
+                                // Planes are shared by all decoded trees and are released separately.
+                                foreach (EditorLayer layer in LayerCompositor.Enumerate(layers))
+                                    if (layer.Text != null) layer.Text.Dispose();
+                            }
                         }
                     }
                     entry.Selection = ReadSelection(reader, selections, states[stateId].Size);
@@ -11556,7 +11832,7 @@ internal static class WorkspaceCheckpoint
                             (entry.Slices == null || entry.SelectedSlice >= entry.Slices.Length)))
                             throw new InvalidDataException("Invalid selected slice.");
                     }
-                    if (signature == HistorySignature)
+                    if (signature == HistorySignature || signature == GuideHistorySignature)
                     {
                         entry.VerticalGuides = ReadGuidePositions(reader);
                         entry.HorizontalGuides = ReadGuidePositions(reader);
@@ -11602,35 +11878,6 @@ internal static class WorkspaceCheckpoint
         if (id == planes.Count) planes.Add(ReadPlane(reader, size));
         if (planes[id].Size != size) throw new InvalidDataException("Plane dimensions differ from the canvas.");
         return planes[id];
-    }
-
-    private static void WritePlane(BinaryWriter writer, Bitmap plane)
-    {
-        // Disk I/O must never hold a GDI+ pixel lock on an editor-owned plane.
-        Bitmap copy;
-        float dpiX, dpiY;
-        lock (plane)
-        {
-            dpiX = plane.HorizontalResolution;
-            dpiY = plane.VerticalResolution;
-            copy = LayerCompositor.Clone(plane);
-        }
-        using (Bitmap snapshot = copy)
-        {
-            writer.Write(dpiX); writer.Write(dpiY);
-            var rectangle = new Rectangle(Point.Empty, snapshot.Size);
-            BitmapData data = snapshot.LockBits(rectangle, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
-            try
-            {
-                var row = new byte[checked(snapshot.Width * 4)];
-                for (int y = 0; y < snapshot.Height; y++)
-                {
-                    Marshal.Copy(IntPtr.Add(data.Scan0, y * data.Stride), row, 0, row.Length);
-                    writer.Write(row);
-                }
-            }
-            finally { snapshot.UnlockBits(data); }
-        }
     }
 
     private static Bitmap ReadPlane(BinaryReader reader, Size size)
@@ -15466,7 +15713,7 @@ internal static class DisplayScalePreference
 internal sealed class CenteredUpdateMenuStrip : MenuStrip
 {
     private ToolStripItem update, previous;
-    private readonly ToolStripLabel counter = new ToolStripLabel("#2") {
+    private readonly ToolStripLabel counter = new ToolStripLabel("#3") {
         Name = "UpdateNumber", ToolTipText = "Installed update", AccessibleName = "Installed update number"
     };
 
