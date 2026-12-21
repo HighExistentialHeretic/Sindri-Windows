@@ -347,6 +347,9 @@ internal sealed partial class SindriWindow : EditorScaledForm, IMessageFilter
         };
         preview.LostFocus += delegate { preview.SetSpacePressed(false); };
         Shown += delegate { preview.Focus(); };
+        AllowDrop = true;
+        DragEnter += PreviewDragEnter;
+        DragDrop += PreviewDragDrop;
         preview.AllowDrop = true;
         preview.DragEnter += PreviewDragEnter;
         preview.DragDrop += PreviewDragDrop;
@@ -578,15 +581,43 @@ internal sealed partial class SindriWindow : EditorScaledForm, IMessageFilter
 
     private void PreviewDragEnter(object sender, DragEventArgs e)
     {
-        var paths = e.Data == null ? null : e.Data.GetData(DataFormats.FileDrop) as string[];
-        e.Effect = paths != null && paths.Length == 1 && (e.AllowedEffect & DragDropEffects.Copy) != 0
-            ? DragDropEffects.Copy : DragDropEffects.None;
+        e.Effect = DragDropEffects.None;
+        if (bulkRunning || endingWorkspace || e.Data == null || (e.AllowedEffect & DragDropEffects.Copy) == 0) return;
+        try
+        {
+            if (e.Data.GetDataPresent(DataFormats.FileDrop) || e.Data.GetDataPresent(DataFormats.Bitmap) ||
+                e.Data.GetDataPresent("PNG") || e.Data.GetDataPresent("image/png") ||
+                e.Data.GetDataPresent("image/jpeg") || e.Data.GetDataPresent("FileContents"))
+                e.Effect = DragDropEffects.Copy;
+        }
+        catch (ExternalException) { }
     }
 
     private void PreviewDragDrop(object sender, DragEventArgs e)
     {
-        var paths = e.Data == null ? null : e.Data.GetData(DataFormats.FileDrop) as string[];
-        if (paths != null && paths.Length == 1) RunFileAction(() => LoadImage(paths[0], true));
+        PreviewDragEnter(sender, e);
+        if (e.Effect != DragDropEffects.Copy) return;
+        e.Effect = DragDropEffects.None;
+        RunFileAction(() =>
+        {
+            var paths = e.Data.GetData(DataFormats.FileDrop) as string[];
+            if (paths != null && paths.Length > 0)
+            {
+                foreach (string path in paths)
+                {
+                    if (!ImageFiles.CanWrite(path) && !TextProject.IsProject(path) &&
+                        !string.Equals(Path.GetExtension(path), ".ico", StringComparison.OrdinalIgnoreCase)) continue;
+                    LoadImage(path, true);
+                    e.Effect = DragDropEffects.Copy;
+                }
+                if (e.Effect == DragDropEffects.Copy) return;
+            }
+            Bitmap bitmap = ImageFiles.FromClipboard(e.Data);
+            if (bitmap == null) bitmap = ImageFiles.ReadVirtualPicture(e.Data);
+            if (bitmap == null) throw new InvalidDataException("Drop an image file or drag the picture itself instead of a link.");
+            PlaceRaster(bitmap, "Dropped image", null, false);
+            e.Effect = DragDropEffects.Copy;
+        });
     }
 
     private void CopyImage()
@@ -7285,6 +7316,7 @@ internal sealed partial class SindriWindow
         {
             UpdateLayerDrop(sender, e);
             layerTree.ShowLayerDrop(null, false);
+            if (e.Effect == DragDropEffects.Copy) { PreviewDragDrop(sender, e); return; }
             if (e.Effect != DragDropEffects.Move) return;
             Point point = layerTree.PointToClient(new Point(e.X, e.Y));
             TreeNode target = layerTree.GetNodeAt(point);
@@ -7710,6 +7742,8 @@ internal sealed partial class SindriWindow
 
     private void UpdateLayerDrop(object sender, DragEventArgs e)
     {
+        PreviewDragEnter(sender, e);
+        if (e.Effect == DragDropEffects.Copy) { layerTree.ShowLayerDrop(null, false); return; }
         Point point = layerTree.PointToClient(new Point(e.X, e.Y));
         TreeNode target = layerTree.GetNodeAt(point);
         var source = e.Data == null ? null : e.Data.GetData(typeof(TreeNode)) as TreeNode;
@@ -14582,9 +14616,75 @@ internal static class ImageFiles
     internal static Bitmap FromClipboard(IDataObject data)
     {
         if (data == null) return null;
-        object png = data.GetData("PNG", false);
+        foreach (string format in new[] { "PNG", "image/png", "image/jpeg" })
+        {
+            Bitmap decoded = ReadEncodedImage(data, format);
+            if (decoded != null) return decoded;
+        }
+        var image = data.GetData(DataFormats.Bitmap, true) as Image;
+        if (image == null) return null;
+        return Resize(image, image.Width, image.Height);
+    }
+
+    [DllImport("ole32.dll")]
+    private static extern void ReleaseStgMedium(ref System.Runtime.InteropServices.ComTypes.STGMEDIUM medium);
+
+    internal static Bitmap ReadVirtualPicture(IDataObject data)
+    {
+        // Browsers can expose a virtual file as an indexed OLE stream instead of a disk path.
+        var source = data as System.Runtime.InteropServices.ComTypes.IDataObject;
+        if (source != null && data.GetDataPresent("FileContents", false))
+        {
+            var format = new System.Runtime.InteropServices.ComTypes.FORMATETC {
+                cfFormat = unchecked((short)DataFormats.GetFormat("FileContents").Id),
+                dwAspect = System.Runtime.InteropServices.ComTypes.DVASPECT.DVASPECT_CONTENT,
+                tymed = System.Runtime.InteropServices.ComTypes.TYMED.TYMED_ISTREAM, lindex = 0
+            };
+            System.Runtime.InteropServices.ComTypes.STGMEDIUM medium;
+            try
+            {
+                source.GetData(ref format, out medium);
+                try
+                {
+                    if (medium.tymed == format.tymed && medium.unionmember != IntPtr.Zero)
+                    {
+                        var input = (System.Runtime.InteropServices.ComTypes.IStream)Marshal.GetObjectForIUnknown(medium.unionmember);
+                        IntPtr count = Marshal.AllocHGlobal(sizeof(int));
+                        try
+                        {
+                            using (var buffer = new MemoryStream())
+                            {
+                                var bytes = new byte[65536];
+                                while (true)
+                                {
+                                    input.Read(bytes, bytes.Length, count);
+                                    int n = Marshal.ReadInt32(count);
+                                    if (n == 0) break;
+                                    if (buffer.Length + n > 256L * 1024 * 1024)
+                                        throw new InvalidDataException("Save this large picture to disk and drop the file instead.");
+                                    buffer.Write(bytes, 0, n);
+                                }
+                                buffer.Position = 0;
+                                return Decode(buffer);
+                            }
+                        }
+                        finally { Marshal.FreeHGlobal(count); }
+                    }
+                }
+                finally { ReleaseStgMedium(ref medium); }
+            }
+            catch (COMException) { }
+            catch (NotSupportedException) { }
+        }
+        return ReadEncodedImage(data, "FileContents");
+    }
+
+    private static Bitmap ReadEncodedImage(IDataObject data, string format)
+    {
+        if (!data.GetDataPresent(format, false)) return null;
         try
         {
+            object png = data.GetData(format, false);
             var stream = png as Stream;
             if (stream != null)
             {
@@ -14596,9 +14696,8 @@ internal static class ImageFiles
                 using (var buffer = new MemoryStream(bytes, false)) return Decode(buffer);
         }
         catch (ArgumentException) { }
-        var image = data.GetData(DataFormats.Bitmap, true) as Image;
-        if (image == null) return null;
-        return Resize(image, image.Width, image.Height);
+        catch (ExternalException) { }
+        return null;
     }
 
     internal static Bitmap Resize(Image image, int width, int height)
@@ -15713,7 +15812,7 @@ internal static class DisplayScalePreference
 internal sealed class CenteredUpdateMenuStrip : MenuStrip
 {
     private ToolStripItem update, previous;
-    private readonly ToolStripLabel counter = new ToolStripLabel("#3") {
+    private readonly ToolStripLabel counter = new ToolStripLabel("#4") {
         Name = "UpdateNumber", ToolTipText = "Installed update", AccessibleName = "Installed update number"
     };
 
