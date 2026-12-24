@@ -30,6 +30,9 @@ jobs:
           unzip -tq "$file"
           digest=$(sha256sum "$file" | cut -d' ' -f1)
           echo "$build $digest" > Sindri-version.txt
+          # The number people see is the one inside the app. The build number only orders the downloads.
+          number=$(unzip -p "$file" Source/Sindri.cs | grep -oP 'ToolStripLabel\("#\K[0-9]+')
+          [[ $number =~ ^[1-9][0-9]*$ ]]
           latest=$(gh release list --exclude-drafts --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName // ""')
           if [[ -z "$latest" || "$build" -gt "${latest#build-}" ]]; then
             # Keep Code > Download ZIP and the release tag runnable as well.
@@ -39,11 +42,11 @@ jobs:
             mv "$RUNNER_TEMP/portable/Compile and Run.cmd" .
             mv "$RUNNER_TEMP/portable" "Sindri files"
             git add -- 'Compile and Run.cmd' 'Sindri files'
-            git -c user.name=Sindri -c user.email=actions@users.noreply.github.com commit --allow-empty -m "Portable Windows build $build"
+            git -c user.name=Sindri -c user.email=actions@users.noreply.github.com commit --allow-empty -m "Sindri #$number for Windows (build $build)"
             git push origin HEAD:main
             git archive --format=zip -o ../Sindri-Windows.zip HEAD 'Compile and Run.cmd' 'Sindri files'
             cd ..
-            gh release create "build-$build" --target main --latest --title "Sindri for Windows x64 · Build $build" --notes "Download Sindri-Windows.zip, extract everything and double-click Compile and Run.cmd. The other files are for automatic updates." Sindri-Windows.zip "$file" Sindri-version.txt
+            gh release create "build-$build" --target main --latest --title "Sindri #$number" --notes "Download Sindri-Windows.zip, extract everything and double-click Compile and Run.cmd. The other files are for automatic updates." Sindri-Windows.zip "$file" Sindri-version.txt
             test "$(gh release view "build-$build" --json assets --jq '.assets[] | select(.name=="Sindri-develop-win-x64.zip") | .digest')" = "sha256:$digest"
           fi
           gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$GITHUB_REF_NAME"
