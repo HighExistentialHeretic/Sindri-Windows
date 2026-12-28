@@ -270,6 +270,14 @@ internal sealed partial class SindriWindow : EditorScaledForm, IMessageFilter
         // Docked child controls resize inside base.OnResize, before SizeChanged fires.
         if (movingOrSizing) ResizingWindow = true;
         base.OnResize(e);
+        // Windows can restore a full screen window by itself, for example with Win+Down.
+        if (screenMode != ScreenMode.Standard && !changingScreen && WindowState == FormWindowState.Normal)
+            BeginInvoke((Action)delegate
+            {
+                if (screenMode == ScreenMode.Standard || WindowState != FormWindowState.Normal) return;
+                standardMaximized = false;
+                SetScreenMode(ScreenMode.Standard);
+            });
     }
 
     private SindriWindow()
@@ -343,6 +351,12 @@ internal sealed partial class SindriWindow : EditorScaledForm, IMessageFilter
         var view = new ToolStripMenuItem("&View");
         fit = AddCommand(view, "&Fit to window", Keys.Control | Keys.D0, () => preview.SetFit(true));
         actualSize = AddCommand(view, "&Actual pixels (100%)", Keys.Control | Keys.D1, () => preview.SetFit(false));
+        view.DropDownItems.Add(new ToolStripSeparator());
+        var screen = new ToolStripMenuItem("&Screen Mode");
+        AddScreenMode(screen, "&Standard", ScreenMode.Standard);
+        AddScreenMode(screen, "&Full Screen With Menus", ScreenMode.FullWithMenus);
+        AddScreenMode(screen, "Full Screen, &Picture Only", ScreenMode.PictureOnly);
+        view.DropDownItems.Add(screen);
         var canvas = new ToolStripMenuItem("&Canvas");
         resizeCanvas = AddCommand(canvas, "&Resize canvas", Keys.None, ResizeCanvas);
         AddCommand(canvas, "Adapt canvas to layer", Keys.None, AdaptCanvasToLayer);
@@ -420,6 +434,7 @@ internal sealed partial class SindriWindow : EditorScaledForm, IMessageFilter
         Controls.Add(CreateEditorBody(workspace));
         Controls.Add(footer);
         Controls.Add(menu);
+        statusBar = footer;
         UpdateStatus();
     }
 
@@ -438,6 +453,7 @@ internal sealed partial class SindriWindow : EditorScaledForm, IMessageFilter
         layerTree.HandleCreated += delegate { EditorTheme.StyleScrollbars(layerTree); };
         var body = new Panel();
         Control inspector = CreateLayersPanel(), options = CreateToolOptions(), rail = CreateToolRail();
+        inspectorPanel = inspector;
         body.Controls.Add(workspace);
         body.Controls.Add(inspector);
         body.Controls.Add(options);
@@ -449,7 +465,8 @@ internal sealed partial class SindriWindow : EditorScaledForm, IMessageFilter
         Action layout = delegate
         {
             if (live != null) return;
-            int required = inspector.Width + options.Width + rail.Width + EditorUiLayout.Pixels(viewport, 220);
+            int required = (InspectorShown ? inspector.Width : 0) + (panelsHidden ? 0 : options.Width + rail.Width) +
+                EditorUiLayout.Pixels(viewport, 220);
             bool scroll = required > viewport.Width;
             Size size = new Size(Math.Max(required, viewport.Width),
                 Math.Max(1, viewport.Height - (scroll ? SystemInformation.HorizontalScrollBarHeight : 0)));
@@ -495,8 +512,135 @@ internal sealed partial class SindriWindow : EditorScaledForm, IMessageFilter
         inspector.SizeChanged += delegate { layout(); };
         options.SizeChanged += delegate { layout(); };
         rail.SizeChanged += delegate { layout(); };
+        layoutBody = layout;
         layout();
         return viewport;
+    }
+
+    private enum ScreenMode { Standard, FullWithMenus, PictureOnly }
+
+    private ScreenMode screenMode;
+    private bool panelsHidden, inspectorHidden, panelsHiddenBefore, changingScreen, standardMaximized;
+    private Rectangle standardBounds;
+    private Control inspectorPanel, statusBar;
+    private Action layoutBody;
+
+    private bool InspectorShown { get { return !panelsHidden && !inspectorHidden; } }
+    private bool BarsHidden { get { return screenMode == ScreenMode.PictureOnly && panelsHidden; } }
+
+    private void AddScreenMode(ToolStripMenuItem menu, string label, ScreenMode mode)
+    {
+        ToolStripMenuItem item = AddCommand(menu, label, Keys.None, () => SetScreenMode(mode));
+        menu.DropDownOpening += delegate
+        {
+            item.Checked = screenMode == mode;
+            item.Enabled = mode != ScreenMode.PictureOnly || Image != null;
+        };
+    }
+
+    private void StepScreenMode(int step)
+    {
+        // Without a picture there is nothing to show on its own.
+        int count = Image == null ? 2 : 3;
+        SetScreenMode((ScreenMode)(((int)screenMode + step + count) % count));
+    }
+
+    private void SetScreenMode(ScreenMode mode)
+    {
+        if (mode == screenMode || changingScreen) return;
+        bool wasFull = screenMode != ScreenMode.Standard, full = mode != ScreenMode.Standard;
+        if (mode == ScreenMode.PictureOnly) { panelsHiddenBefore = panelsHidden; panelsHidden = true; }
+        else if (screenMode == ScreenMode.PictureOnly) panelsHidden = panelsHiddenBefore;
+
+        changingScreen = true;
+        SuspendLayout();
+        try
+        {
+            if (full && !wasFull)
+            {
+                standardBounds = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
+                standardMaximized = WindowState == FormWindowState.Maximized;
+                screenMode = mode;
+                // Windows covers the taskbar only when the frame is gone before the window is maximized.
+                WindowState = FormWindowState.Normal;
+                FormBorderStyle = FormBorderStyle.None;
+                WindowState = FormWindowState.Maximized;
+            }
+            else if (!full)
+            {
+                WindowState = FormWindowState.Normal;
+                FormBorderStyle = FormBorderStyle.Sizable;
+                Bounds = standardBounds;
+                if (standardMaximized) WindowState = FormWindowState.Maximized;
+            }
+            screenMode = mode;
+        }
+        finally
+        {
+            changingScreen = false;
+            ResumeLayout(true);
+        }
+        ShowPanels();
+    }
+
+    private void TogglePanels(bool inspectorOnly)
+    {
+        if (inspectorOnly && !panelsHidden) inspectorHidden = !inspectorHidden;
+        else
+        {
+            panelsHidden = !panelsHidden;
+            inspectorHidden = false;
+        }
+        ShowPanels();
+    }
+
+    private void ShowPanels()
+    {
+        SuspendLayout();
+        try
+        {
+            MainMenuStrip.Visible = statusBar.Visible = !BarsHidden;
+            documentTabs.Visible = documents.Count != 0 && !BarsHidden;
+            toolRail.Parent.Visible = toolOptions.Visible = !panelsHidden;
+            inspectorPanel.Visible = InspectorShown;
+        }
+        finally { ResumeLayout(true); }
+        layoutBody();
+        if (Image != null) preview.Focus();
+        Invalidate(true);
+    }
+
+    // Closing the last picture must not leave a start page without menus.
+    private void RestorePanels()
+    {
+        if (screenMode == ScreenMode.PictureOnly) SetScreenMode(ScreenMode.FullWithMenus);
+        if (!panelsHidden && !inspectorHidden) return;
+        panelsHidden = inspectorHidden = false;
+        ShowPanels();
+    }
+
+    private bool ProcessScreenKey(Message message, Keys keys)
+    {
+        Keys key = keys & Keys.KeyCode, modifiers = keys & Keys.Modifiers;
+        if (key != FullScreenShortcut && key != ScreenModeShortcut && key != PanelsShortcut && key != Keys.Escape) return false;
+        if (modifiers != Keys.None && (modifiers != Keys.Shift || key == Keys.Escape)) return false;
+        if (key != FullScreenShortcut && EditingField) return false;
+        if (endingWorkspace || selecting || drawingDrag || textDrag || draggingCrop || preview.IsPanning) return false;
+        if (key == Keys.Escape)
+        {
+            // Escape first cancels whatever is in progress.
+            if (screenMode == ScreenMode.Standard || bulkRunning || selection != null || selectedText != null || !nudge.IsEmpty ||
+                placingVerticalGuide.HasValue || lassoPoints.Count != 0 || magneticLasso != null || drawingPoints.Count != 0 ||
+                Image != null && ActiveTool == CanvasTool.Crop) return false;
+            SetScreenMode(ScreenMode.Standard);
+            return true;
+        }
+        if (key == PanelsShortcut && Image == null) return false;
+        // Holding the key down must not keep switching.
+        if ((message.LParam.ToInt64() & (1L << 30)) != 0) return true;
+        if (key == PanelsShortcut) TogglePanels(modifiers == Keys.Shift);
+        else StepScreenMode(modifiers == Keys.Shift ? -1 : 1);
+        return true;
     }
 
     private void RunFileAction(Action action)
@@ -548,6 +692,9 @@ internal sealed partial class SindriWindow : EditorScaledForm, IMessageFilter
     private const Keys SwapColorsShortcut = Keys.X;
     private const Keys NextTabShortcut = Keys.Control | Keys.Tab;
     private const Keys PreviousTabShortcut = Keys.Control | Keys.Shift | Keys.Tab;
+    private const Keys FullScreenShortcut = Keys.F11;
+    private const Keys ScreenModeShortcut = Keys.F;
+    private const Keys PanelsShortcut = Keys.Tab;
     private const Keys AlternateRedoShortcut = Keys.Control | Keys.Shift | Keys.Z;
 
     private List<string> BuildKeyboardShortcutList()
@@ -571,6 +718,11 @@ internal sealed partial class SindriWindow : EditorScaledForm, IMessageFilter
             ShortcutText(NextTabShortcut) + "   —   Next document tab",
             ShortcutText(PreviousTabShortcut) + "   —   Previous document tab",
             ShortcutText(SwapColorsShortcut) + "   —   Swap foreground and background colors",
+            ShortcutText(FullScreenShortcut) + " / " + ShortcutText(ScreenModeShortcut) + "   —   Next screen mode: full screen, picture only, standard",
+            ShortcutText(Keys.Shift | FullScreenShortcut) + " / " + ShortcutText(Keys.Shift | ScreenModeShortcut) + "   —   Previous screen mode",
+            "Esc   —   Leave full screen when there is nothing to cancel",
+            ShortcutText(PanelsShortcut) + "   —   Hide or show the panels",
+            ShortcutText(Keys.Shift | PanelsShortcut) + "   —   Hide or show the panels on the right",
             "Enter / Esc   —   Apply / reset the Crop frame",
             "Ctrl + Enter   —   Apply text from the sidebar (Enter adds a line)",
             "Text tool + drag   —   Mark a box for wrapped text",
@@ -1192,6 +1344,21 @@ internal sealed partial class SindriWindow
         return null;
     }
 
+    // Keystrokes stay with the active editor while entering a value or using a dropdown.
+    private bool EditingField
+    {
+        get
+        {
+            for (Control control = ActiveControl; control != null;)
+            {
+                if (control is TextBoxBase || control is ComboBox || control is UpDownBase) return true;
+                var container = control as ContainerControl;
+                control = container == null ? null : container.ActiveControl;
+            }
+            return false;
+        }
+    }
+
     private bool ProcessToolShortcut(Message message, Keys keys)
     {
         if (bulkRunning || endingWorkspace || selecting || drawingDrag || textDrag || preview.IsPanning)
@@ -1199,13 +1366,7 @@ internal sealed partial class SindriWindow
         Keys modifiers = keys & Keys.Modifiers;
         if (modifiers != Keys.None && modifiers != Keys.Shift) return false;
 
-        // Leave keystrokes with the active editor while entering a value or using a dropdown.
-        for (Control control = ActiveControl; control != null;)
-        {
-            if (control is TextBoxBase || control is ComboBox || control is UpDownBase) return false;
-            var container = control as ContainerControl;
-            control = container == null ? null : container.ActiveControl;
-        }
+        if (EditingField) return false;
 
         if (keys == SwapColorsShortcut)
         {
@@ -11405,6 +11566,7 @@ internal sealed partial class SindriWindow
             return true;
         }
         if (NudgeKey(keys)) return true;
+        if (ProcessScreenKey(message, keys)) return true;
         return ProcessToolShortcut(message, keys) || base.ProcessCmdKey(ref message, keys);
     }
 
@@ -11441,7 +11603,7 @@ internal sealed partial class SindriWindow
         document.Page.Text = TabCaption(document);
         documents.Add(document);
         syncingTabs = true;
-        try { documentTabs.TabPages.Add(document.Page); documentTabs.Visible = true; }
+        try { documentTabs.TabPages.Add(document.Page); documentTabs.Visible = !BarsHidden; }
         finally { syncingTabs = false; }
         ActivateDocument(document);
     }
@@ -11657,9 +11819,10 @@ internal sealed partial class SindriWindow
         if (currentDocument == document)
             ActivateDocument(documents.Count == 1 ? null : documents[index == documents.Count - 1 ? index - 1 : index + 1]);
         syncingTabs = true;
-        try { documentTabs.TabPages.Remove(document.Page); documents.RemoveAt(index); documentTabs.Visible = documents.Count != 0; }
+        try { documentTabs.TabPages.Remove(document.Page); documents.RemoveAt(index); documentTabs.Visible = documents.Count != 0 && !BarsHidden; }
         finally { syncingTabs = false; }
         document.Dispose();
+        if (documents.Count == 0) RestorePanels();
     }
 
     private void CloseWorkspace(FormClosingEventArgs e)
@@ -12140,8 +12303,10 @@ internal sealed partial class SindriWindow
         var snapshot = new WorkspaceSnapshot
         {
             ActiveId = currentDocument == null ? null : currentDocument.RecoveryId,
-            WindowBounds = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds,
-            Maximized = WindowState == FormWindowState.Maximized,
+            // Sindri reopens as an ordinary window, also when it was closed in full screen.
+            WindowBounds = screenMode != ScreenMode.Standard ? standardBounds :
+                WindowState == FormWindowState.Normal ? Bounds : RestoreBounds,
+            Maximized = screenMode != ScreenMode.Standard ? standardMaximized : WindowState == FormWindowState.Maximized,
             ToolSettings = CaptureWorkspaceToolSettings()
         };
         try
@@ -17412,7 +17577,7 @@ internal static class DisplayScalePreference
 internal sealed class CenteredUpdateMenuStrip : MenuStrip
 {
     private ToolStripItem update, previous;
-    private readonly ToolStripLabel counter = new ToolStripLabel("#14") {
+    private readonly ToolStripLabel counter = new ToolStripLabel("#15") {
         Name = "UpdateNumber", ToolTipText = "Installed update", AccessibleName = "Installed update number"
     };
 
@@ -19232,7 +19397,7 @@ internal sealed partial class SindriWindow
         if (bar == null || layerTree.Parent == null) return Rectangle.Empty;
         int side = ClientSize.Width;
         for (Control panel = layerTree; panel != this && panel != null; panel = panel.Parent)
-            if (panel.Dock == DockStyle.Right) side = WindowBounds(panel).Left;
+            if (panel.Dock == DockStyle.Right && panel.Visible) side = WindowBounds(panel).Left;
         if (control != bar && WindowBounds(control).Left >= side) return Rectangle.Empty;
         Rectangle button = bar.UpdateArea;
         float ui = EditorUiLayout.ScaleOf(bar);
