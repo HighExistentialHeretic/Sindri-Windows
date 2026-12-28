@@ -513,6 +513,7 @@ internal sealed partial class SindriWindow : EditorScaledForm, IMessageFilter
         options.SizeChanged += delegate { layout(); };
         rail.SizeChanged += delegate { layout(); };
         layoutBody = layout;
+        viewportPanel = viewport;
         layout();
         return viewport;
     }
@@ -522,7 +523,7 @@ internal sealed partial class SindriWindow : EditorScaledForm, IMessageFilter
     private ScreenMode screenMode;
     private bool panelsHidden, inspectorHidden, panelsHiddenBefore, changingScreen, standardMaximized;
     private Rectangle standardBounds;
-    private Control inspectorPanel, statusBar;
+    private Control inspectorPanel, statusBar, viewportPanel;
     private Action layoutBody;
 
     private bool InspectorShown { get { return !panelsHidden && !inspectorHidden; } }
@@ -548,6 +549,11 @@ internal sealed partial class SindriWindow : EditorScaledForm, IMessageFilter
     private void SetScreenMode(ScreenMode mode)
     {
         if (mode == screenMode || changingScreen) return;
+        SwitchCovered(() => ChangeScreenMode(mode));
+    }
+
+    private void ChangeScreenMode(ScreenMode mode)
+    {
         bool wasFull = screenMode != ScreenMode.Standard, full = mode != ScreenMode.Standard;
         if (mode == ScreenMode.PictureOnly) { panelsHiddenBefore = panelsHidden; panelsHidden = true; }
         else if (screenMode == ScreenMode.PictureOnly) panelsHidden = panelsHiddenBefore;
@@ -591,7 +597,7 @@ internal sealed partial class SindriWindow : EditorScaledForm, IMessageFilter
             panelsHidden = !panelsHidden;
             inspectorHidden = false;
         }
-        ShowPanels();
+        SwitchCovered(ShowPanels);
     }
 
     private void ShowPanels()
@@ -606,8 +612,18 @@ internal sealed partial class SindriWindow : EditorScaledForm, IMessageFilter
         }
         finally { ResumeLayout(true); }
         layoutBody();
-        if (Image != null) preview.Focus();
         Invalidate(true);
+    }
+
+    private void SwitchCovered(Action change)
+    {
+        using (var cover = new ScreenCover(this, viewportPanel))
+        {
+            change();
+            // A panel that is not being drawn cannot take the focus.
+            cover.ResumeDrawing();
+            if (Image != null) preview.Focus();
+        }
     }
 
     // Closing the last picture must not leave a start page without menus.
@@ -616,7 +632,7 @@ internal sealed partial class SindriWindow : EditorScaledForm, IMessageFilter
         if (screenMode == ScreenMode.PictureOnly) SetScreenMode(ScreenMode.FullWithMenus);
         if (!panelsHidden && !inspectorHidden) return;
         panelsHidden = inspectorHidden = false;
-        ShowPanels();
+        SwitchCovered(ShowPanels);
     }
 
     private bool ProcessScreenKey(Message message, Keys keys)
@@ -17574,10 +17590,138 @@ internal static class DisplayScalePreference
     internal static float Factor(int percent, int dpi) { return percent == 0 ? (dpi > 0 ? dpi / 96f : 1f) : percent / 100f; }
 }
 
+// Keeps the old picture of the screen in front while a window changes its size and panels underneath.
+// Without it, every panel can be seen being drawn on its own, with black areas in between.
+internal sealed class ScreenCover : IDisposable
+{
+    private const int TransitionsDisabled = 3, SetRedraw = 0x000B;
+    private readonly Form window;
+    private Control content;
+    private readonly Picture picture;
+
+    internal ScreenCover(Form window, Control content)
+    {
+        this.window = window;
+        if (!window.Visible || window.WindowState == FormWindowState.Minimized) return;
+        // The sizes in between must not be drawn at all.
+        this.content = content;
+        SendMessage(content.Handle, SetRedraw, IntPtr.Zero, IntPtr.Zero);
+        // Windows would otherwise animate the new size after the cover is gone.
+        SetTransitions(false);
+        Bitmap image = null;
+        try
+        {
+            Rectangle screen = Screen.FromControl(window).Bounds;
+            image = new Bitmap(screen.Width, screen.Height, PixelFormat.Format32bppRgb);
+            using (Graphics graphics = Graphics.FromImage(image)) graphics.CopyFromScreen(screen.Location, Point.Empty, screen.Size);
+            picture = new Picture(image, screen);
+            picture.Show();
+            picture.Refresh();
+            DwmFlush();
+        }
+        catch (Exception error)
+        {
+            // A locked or remote screen may refuse to be copied. The switch works without the cover.
+            if (!(error is System.ComponentModel.Win32Exception) && !(error is ExternalException) && !(error is ArgumentException)) throw;
+            if (picture != null) picture.Dispose();
+            else if (image != null) image.Dispose();
+            picture = null;
+        }
+    }
+
+    public void Dispose()
+    {
+        try
+        {
+            const uint invalidate = 1, erase = 4, allChildren = 0x80, updateNow = 0x100, frame = 0x400;
+            ResumeDrawing();
+            if (window.IsHandleCreated)
+            {
+                RedrawWindow(window.Handle, IntPtr.Zero, IntPtr.Zero, invalidate | erase | allChildren | updateNow | frame);
+                DwmFlush();
+            }
+        }
+        finally
+        {
+            if (picture != null) picture.Dispose();
+            if (window.IsHandleCreated) SetTransitions(true);
+        }
+    }
+
+    internal void ResumeDrawing()
+    {
+        if (content != null && content.IsHandleCreated) SendMessage(content.Handle, SetRedraw, new IntPtr(1), IntPtr.Zero);
+        content = null;
+    }
+
+    private void SetTransitions(bool enabled)
+    {
+        int disabled = enabled ? 0 : 1;
+        DwmSetWindowAttribute(window.Handle, TransitionsDisabled, ref disabled, sizeof(int));
+    }
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool RedrawWindow(IntPtr window, IntPtr area, IntPtr region, uint flags);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr SendMessage(IntPtr window, int message, IntPtr first, IntPtr second);
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmFlush();
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
+
+    private sealed class Picture : Form
+    {
+        private readonly Bitmap image;
+
+        internal Picture(Bitmap image, Rectangle screen)
+        {
+            this.image = image;
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.Manual;
+            AutoScaleMode = AutoScaleMode.None;
+            ShowInTaskbar = false;
+            SetStyle(ControlStyles.Opaque | ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint, true);
+            Bounds = screen;
+        }
+
+        protected override bool ShowWithoutActivation { get { return true; } }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                const int topMost = 8, toolWindow = 0x80, noActivate = 0x08000000;
+                CreateParams result = base.CreateParams;
+                result.ExStyle |= topMost | toolWindow | noActivate;
+                return result;
+            }
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            int disabled = 1;
+            DwmSetWindowAttribute(Handle, TransitionsDisabled, ref disabled, sizeof(int));
+        }
+
+        protected override void OnPaint(PaintEventArgs e) { e.Graphics.DrawImageUnscaled(image, 0, 0); }
+
+        protected override void Dispose(bool disposing)
+        {
+            base.Dispose(disposing);
+            if (disposing) image.Dispose();
+        }
+    }
+}
+
 internal sealed class CenteredUpdateMenuStrip : MenuStrip
 {
     private ToolStripItem update, previous;
-    private readonly ToolStripLabel counter = new ToolStripLabel("#15") {
+    private readonly ToolStripLabel counter = new ToolStripLabel("#16") {
         Name = "UpdateNumber", ToolTipText = "Installed update", AccessibleName = "Installed update number"
     };
 
