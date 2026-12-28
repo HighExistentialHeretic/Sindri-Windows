@@ -255,6 +255,12 @@ internal sealed partial class SindriWindow : EditorScaledForm, IMessageFilter
             brushBusyDelay.Stop();
             if (bulkRunning && !endingWorkspace) ShowBrushBusy(ActiveTool.ToString());
         };
+        nudgeTimer.Tick += delegate { RunFileAction(() => { }); };
+        paintLineTimer.Tick += delegate
+        {
+            paintLineTimer.Stop();
+            if (paintLineWaiting && paintLineStart.HasValue && drawingDrag) RunFileAction(PaintLine);
+        };
         airbrushTimer.Tick += delegate
         {
             if (drawingDrag && ActiveTool == CanvasTool.Brush && brushSettings.Airbrush && paintSamples.Count != 0)
@@ -329,13 +335,21 @@ internal sealed partial class SindriWindow : EditorScaledForm, IMessageFilter
         KeyDown += delegate(object sender, KeyEventArgs e)
         {
             if (e.KeyCode == Keys.Space && preview.Focused) { preview.SetSpacePressed(true); e.Handled = true; }
-            if (e.KeyCode == Keys.ShiftKey) UpdateSelectionCursor(ModifierKeys | Keys.Shift);
+            if (e.KeyCode == Keys.ShiftKey)
+            {
+                UpdateSelectionCursor(ModifierKeys | Keys.Shift);
+                RefreshConstraint(ModifierKeys | Keys.Shift);
+            }
             SelectionKeys(e);
         };
         KeyUp += delegate(object sender, KeyEventArgs e)
         {
             if (e.KeyCode == Keys.Space) preview.SetSpacePressed(false);
-            if (e.KeyCode == Keys.ShiftKey) UpdateSelectionCursor(ModifierKeys & ~Keys.Shift);
+            if (e.KeyCode == Keys.ShiftKey)
+            {
+                UpdateSelectionCursor(ModifierKeys & ~Keys.Shift);
+                RefreshConstraint(ModifierKeys & ~Keys.Shift);
+            }
         };
         Deactivate += delegate
         {
@@ -345,7 +359,12 @@ internal sealed partial class SindriWindow : EditorScaledForm, IMessageFilter
             preview.SetSelectionModeCursor(SelectionMode.New);
             CancelSelectionGesture();
         };
-        preview.LostFocus += delegate { preview.SetSpacePressed(false); };
+        preview.LostFocus += delegate
+        {
+            preview.SetSpacePressed(false);
+            // Whatever takes the focus must see the finished move.
+            if (!nudge.IsEmpty && !endingWorkspace) RunFileAction(() => { });
+        };
         Shown += delegate { preview.Focus(); };
         AllowDrop = true;
         DragEnter += PreviewDragEnter;
@@ -438,7 +457,16 @@ internal sealed partial class SindriWindow : EditorScaledForm, IMessageFilter
     private void RunFileAction(Action action)
     {
         if (bulkRunning) return;
-        try { action(); }
+        try
+        {
+            if (!nudge.IsEmpty)
+            {
+                FinishNudge();
+                // A large layer moves in the background. The action must wait for the result.
+                if (bulkRunning) { afterNudge = action; return; }
+            }
+            action();
+        }
         catch (Exception error) { ShowError(error.Message); }
     }
 
@@ -516,6 +544,13 @@ internal sealed partial class SindriWindow : EditorScaledForm, IMessageFilter
             "Shift+drag   —   Box-select slices in Slice Select mode",
             "Shift+drag   —   Erase a straight line with the Eraser",
             "Shift+click   —   Erase a straight line from where the Eraser last stopped",
+            "Shift+drag   —   Draw a straight line with Brush or Pencil",
+            "Shift+click   —   Draw a straight line from where Brush or Pencil last stopped",
+            "Shift while dragging   —   Square or circle with Rectangle, Ellipse and their selection tools",
+            "Shift while dragging   —   Level, upright or diagonal with Line, Polygon and Gradient",
+            "Shift while dragging   —   Keep the proportions of the Crop frame",
+            "Arrow keys   —   Move the layer or selected pixels by 1 px with the Move tool",
+            "Shift+arrow keys   —   Move the layer or selected pixels by 10 px with the Move tool",
             "Click [mask]   —   Paint the layer mask (click the layer name to return to the image)",
             "Alt+click   —   Resample with Clone Stamp or Healing Brush",
             "Alt+mouse wheel   —   Change brush or tool size",
@@ -550,6 +585,7 @@ internal sealed partial class SindriWindow : EditorScaledForm, IMessageFilter
     {
         if (preview == null) { layout(); return; }
         preview.KeepZoomDuring(layout);
+        if (paletteRecent != null) FillDockSwatches();
     }
 
     private void EditInterfaceSettings()
@@ -578,7 +614,7 @@ internal sealed partial class SindriWindow : EditorScaledForm, IMessageFilter
             else LoadTextProject(path, import);
             return;
         }
-        if (PsdFile.IsPsd(path)) { OpenPhotoshop(path, import); return; }
+        if (PsdFile.Opens(path)) { OpenPhotoshop(path, import); return; }
         PlaceRaster(ImageFiles.Open(path), Path.GetFileNameWithoutExtension(path),
             import ? null : path, !import);
     }
@@ -630,7 +666,7 @@ internal sealed partial class SindriWindow : EditorScaledForm, IMessageFilter
             {
                 foreach (string path in paths)
                 {
-                    if (!ImageFiles.CanWrite(path) && !TextProject.IsProject(path) && !PsdFile.IsPsd(path) &&
+                    if (!ImageFiles.CanWrite(path) && !TextProject.IsProject(path) && !PsdFile.Opens(path) &&
                         !string.Equals(Path.GetExtension(path), ".ico", StringComparison.OrdinalIgnoreCase)) continue;
                     LoadImage(path, true);
                     e.Effect = DragDropEffects.Copy;
@@ -975,7 +1011,7 @@ internal sealed partial class SindriWindow : EditorScaledForm, IMessageFilter
             ActiveTool == CanvasTool.MagneticLasso ? magneticLasso != null && magneticLasso.Building ?
                 "Tracing the edge from the last anchor…" : "Click to place anchors, then Enter to close along the edge" :
             ActiveTool == CanvasTool.PolygonLasso ? "Click vertices, then Enter to finish" :
-            ActiveTool == CanvasTool.Move ? (selection == null ? "Click to select a visible layer or drag to move it" : "Drag inside the selection to move pixels") : "Middle-drag or Space-drag to pan";
+            ActiveTool == CanvasTool.Move ? (selection == null ? "Click to select a visible layer, drag to move it or use the arrow keys" : "Drag inside the selection or use the arrow keys to move pixels") : "Middle-drag or Space-drag to pan";
         status.Text = string.Format("{0}    {1} x {2} px    |    {3:0.##}%{4}    |    {5}",
             imageName, Image.Width, Image.Height, preview.Zoom * 100, coordinates, editingMask ? "Editing the mask: black hides, white brings back. The image stays unchanged" :
             activeLayer != null && activeLayer.Mask != null && DrawingToolSelected ? "Editing the image itself. Click [mask] beside the layer to paint its mask" : hint);
@@ -1022,6 +1058,8 @@ internal sealed partial class SindriWindow : EditorScaledForm, IMessageFilter
             paletteHints.Dispose();
             drawingPolygonVertices.Dispose();
             airbrushTimer.Dispose();
+            nudgeTimer.Dispose();
+            paintLineTimer.Dispose();
             brushBusyDelay.Dispose();
             if (toolRail != null)
                 foreach (ToolStripItem button in toolRail.Items)
@@ -1228,13 +1266,64 @@ internal sealed partial class SindriWindow
     private string CropHint()
     {
         Rectangle r = preview.CropBounds.Value;
-        return string.Format("{0} × {1} px\n\nDrag edges to resize the canvas. Drag inside to move it. Pixels outside stay on their layers.\n\nEnter applies. Esc resets.", r.Width, r.Height);
+        return string.Format("{0} × {1} px\n\nDrag edges to resize the canvas. Drag inside to move it. Pixels outside stay on their layers. Shift keeps the proportions.\n\nEnter applies. Esc resets.", r.Width, r.Height);
+    }
+
+    private static readonly string[] CropRatioNames = { "Free", "Original", "1 : 1", "5 : 4", "4 : 3", "3 : 2", "16 : 9", "Custom" };
+    private static readonly Size[] CropRatios = { Size.Empty, Size.Empty, new Size(1, 1), new Size(5, 4), new Size(4, 3), new Size(3, 2), new Size(16, 9), Size.Empty };
+    private int cropRatio;
+    private bool cropTurned;
+    private Size customCropRatio = new Size(2, 1);
+
+    // Width divided by height, or nothing for a free crop.
+    private double? CropRatio()
+    {
+        if (cropRatio == 0) return null;
+        Size ratio = cropRatio == 1 ? canvasSize : cropRatio == CropRatios.Length - 1 ? customCropRatio : CropRatios[cropRatio];
+        return cropTurned ? (double)ratio.Height / ratio.Width : (double)ratio.Width / ratio.Height;
+    }
+
+    // The whole canvas, or the largest centered frame with the chosen ratio.
+    private Rectangle StartingCrop()
+    {
+        double? ratio = CropRatio();
+        if (!ratio.HasValue) return new Rectangle(Point.Empty, canvasSize);
+        int width = canvasSize.Width, height = (int)Math.Round(width / ratio.Value);
+        if (height > canvasSize.Height)
+        {
+            height = canvasSize.Height;
+            width = Math.Min(canvasSize.Width, (int)Math.Round(height * ratio.Value));
+        }
+        width = Math.Max(1, width); height = Math.Max(1, height);
+        return new Rectangle((canvasSize.Width - width) / 2, (canvasSize.Height - height) / 2, width, height);
+    }
+
+    // The side or corner opposite the dragged handle stays where it is.
+    private static Rectangle KeepCropRatio(Rectangle start, Rectangle dragged, Point direction, double ratio)
+    {
+        double width = dragged.Width, height = dragged.Height;
+        if (direction.X == 0) width = height * ratio;
+        else if (direction.Y == 0) height = width / ratio;
+        else if (width / ratio > height) height = width / ratio;
+        else width = height * ratio;
+        int w = Math.Max(1, (int)Math.Round(Math.Min(100000, width))), h = Math.Max(1, (int)Math.Round(Math.Min(100000, height)));
+        int x = direction.X < 0 ? start.Right - w : direction.X > 0 ? start.Left : start.Left + (start.Width - w) / 2;
+        int y = direction.Y < 0 ? start.Bottom - h : direction.Y > 0 ? start.Top : start.Top + (start.Height - h) / 2;
+        return new Rectangle(x, y, w, h);
+    }
+
+    private void ChangeCropRatio(Action change)
+    {
+        change();
+        if (!preview.CropBounds.HasValue) return;
+        ResetCrop();
+        RefreshToolOptions(Image != null);
     }
 
     private void ResetCrop()
     {
         EndCropDrag();
-        preview.CropBounds = new Rectangle(Point.Empty, canvasSize);
+        preview.CropBounds = StartingCrop();
         toolOptionHint.Text = CropHint();
         preview.Invalidate();
     }
@@ -1263,6 +1352,11 @@ internal sealed partial class SindriWindow
 
     private void MoveCrop(Point client)
     {
+        DragCrop(client, ModifierKeys);
+    }
+
+    private void DragCrop(Point client, Keys modifiers)
+    {
         if (!draggingCrop)
         {
             preview.SetSliceResizeCursor(preview.CropHandle(client));
@@ -1279,6 +1373,9 @@ internal sealed partial class SindriWindow
                 cropDirection.Y < 0 ? Math.Min(r.Top + dy, r.Bottom - 1) : r.Top,
                 cropDirection.X > 0 ? Math.Max(r.Right + dx, r.Left + 1) : r.Right,
                 cropDirection.Y > 0 ? Math.Max(r.Bottom + dy, r.Top + 1) : r.Bottom);
+            double? ratio = CropRatio();
+            if (!ratio.HasValue && (modifiers & Keys.Shift) != 0) ratio = (double)cropStart.Width / cropStart.Height;
+            if (ratio.HasValue) r = KeepCropRatio(cropStart, r, cropDirection, ratio.Value);
         }
         if (preview.CropBounds == r) return;
         preview.CropBounds = r;
@@ -1298,6 +1395,15 @@ internal sealed partial class SindriWindow
         if (bulkRunning) return;
         if (Image == null || !preview.Focused) return;
         if (e.KeyCode == Keys.Escape && preview.IsPanning) { preview.CancelPan(); e.Handled = true; return; }
+        if (e.KeyCode == Keys.Escape && !nudge.IsEmpty)
+        {
+            nudge = Point.Empty;
+            nudgeTimer.Stop();
+            CancelSelectionGesture();
+            UpdateCanvasStatus();
+            e.Handled = true;
+            return;
+        }
         if (ActiveTool == CanvasTool.Crop && (e.KeyCode == Keys.Enter || e.KeyCode == Keys.Escape))
         {
             if (e.KeyCode == Keys.Enter) RunFileAction(ApplyCrop);
@@ -1382,6 +1488,7 @@ internal sealed partial class SindriWindow
                 preview.TryGetPixel(e.Location, out pixelAtClick) ? (Point?)pixelAtClick : null;
             return;
         }
+        if (!nudge.IsEmpty) RunFileAction(() => { });
         if (bulkRunning || resizingBrush) return;
         if (Image == null || e.Button != MouseButtons.Left || preview.SpacePressed || preview.IsPanning) return;
         if (ActiveTool == CanvasTool.Crop) { BeginCrop(e.Location); return; }
@@ -1444,6 +1551,7 @@ internal sealed partial class SindriWindow
                 }
             }
             selectionStart = image;
+            selectionShiftReleased = (ModifierKeys & Keys.Shift) == 0;
             if (ActiveTool == CanvasTool.Slice)
             {
                 var document = currentDocument;
@@ -1525,7 +1633,7 @@ internal sealed partial class SindriWindow
                     preview.SetSliceDraft(Rectangle.Empty, groupOffset: SliceMoveOffset(image));
                 else preview.SetSliceDraft(SliceBounds(image), movingSlice ? currentDocument.SelectedSlice : -1);
                 break;
-            default: preview.SetSelectionShape(ShapeSelectionBounds(selectionStart, image), ActiveTool == CanvasTool.Ellipse); break;
+            default: preview.SetSelectionShape(ShapeSelectionBounds(selectionStart, ConstrainSelection(image, ModifierKeys)), ActiveTool == CanvasTool.Ellipse); break;
         }
     }
 
@@ -1555,16 +1663,7 @@ internal sealed partial class SindriWindow
                 if (ActiveTool == CanvasTool.Move)
                 {
                     Point offset = MoveOffset(image);
-                    if (offset == Point.Empty) return;
-                    if (selection == null) { MoveActiveLayer(offset); return; }
-                    if (!RasterEditable()) return;
-                    PixelSelection moved = MoveFloatingPixels(offset);
-                    dirty = true;
-                    SetSelection(moved);
-                    RecordEdit("Move selected pixels");
-                    if (floating != null) floating.Revision = BitmapRevision.Read(Image);
-                    RenderLayers();
-                    UpdateStatus();
+                    if (offset != Point.Empty) CommitMove(offset);
                 }
                 else if (ActiveTool == CanvasTool.Lasso)
                 {
@@ -1578,7 +1677,7 @@ internal sealed partial class SindriWindow
                 }
                 else
                 {
-                    using (GraphicsPath path = CreateShape(selectionStart, image))
+                    using (GraphicsPath path = CreateShape(selectionStart, ConstrainSelection(image, ModifierKeys)))
                         CommitSelectionGesture(PixelSelection.Shape(Image.Width, Image.Height, path), EditName(ActiveTool.ToString()) + " selection");
                 }
             }
@@ -2016,7 +2115,7 @@ internal sealed partial class SindriWindow
         PointF first = current.Wire.CanvasPoint(current.First);
         double dx = (pixel.X + .5 - first.X) * preview.Zoom;
         double dy = (pixel.Y + .5 - first.Y) * preview.Zoom;
-        if (current.AnchorCount >= 3 && dx * dx + dy * dy <= 49)
+        if (current.AnchorCount >= 3 && Math.Sqrt(dx * dx + dy * dy) <= EditorUiLayout.Pixels(preview, 7))
         {
             FinishMagneticLasso();
             return;
@@ -2145,8 +2244,82 @@ internal sealed partial class SindriWindow
     }
 
 
+    // Arrow keys move in the preview first. The move is stored after a short pause or before the next action,
+    // so ten key presses are one History step and large pictures stay responsive.
+    private readonly Timer nudgeTimer = new Timer { Interval = 600 };
+    private Point nudge;
+    private Action afterNudge;
+
+    private bool NudgeKey(Keys keys)
+    {
+        Keys key = keys & Keys.KeyCode, modifiers = keys & Keys.Modifiers;
+        int step = modifiers == Keys.Shift ? 10 : 1;
+        Point delta = key == Keys.Left ? new Point(-step, 0) : key == Keys.Right ? new Point(step, 0) :
+            key == Keys.Up ? new Point(0, -step) : key == Keys.Down ? new Point(0, step) : Point.Empty;
+        if (delta.IsEmpty || modifiers != Keys.None && modifiers != Keys.Shift || ActiveTool != CanvasTool.Move ||
+            Image == null || !preview.Focused) return false;
+        // Keep the arrows from moving the focus away while the canvas is busy.
+        if (bulkRunning || endingWorkspace || selecting || preview.IsPanning) return true;
+        try { Nudge(delta); }
+        catch (Exception error) { ShowError(error.Message); }
+        return true;
+    }
+
+    private void Nudge(Point delta)
+    {
+        if (activeLayer == null) return;
+        if (nudge.IsEmpty)
+        {
+            if (!activeLayer.IsVisible) { status.Text = "The selected layer is hidden. Show it before moving it."; return; }
+            if (selection != null ? !RasterEditable() : !LayerEditable() ||
+                System.Linq.Enumerable.Any(LayerCompositor.Enumerate(new[] { activeLayer }), layer => layer.IsLocked)) return;
+        }
+        var next = new Point(Offset(nudge.X + delta.X, Image.Width), Offset(nudge.Y + delta.Y, Image.Height));
+        nudgeTimer.Stop();
+        nudge = next;
+        if (selection != null) preview.SetSelectionOffset(next);
+        else
+        {
+            if (layerDragPreview == null) layerDragPreview = new LayerDragPreview(canvasSize, layers, activeLayer);
+            preview.SetLayerDragPreview(layerDragPreview, next);
+        }
+        status.Text = string.Format("Moved {0}, {1} px", next.X, next.Y);
+        // Back at the start there is nothing to store.
+        if (next.IsEmpty) CancelSelectionGesture();
+        else nudgeTimer.Start();
+    }
+
+    private void FinishNudge()
+    {
+        Point offset = nudge;
+        nudge = Point.Empty;
+        nudgeTimer.Stop();
+        if (offset.IsEmpty) return;
+        try { CommitMove(offset); }
+        finally { CancelSelectionGesture(); }
+    }
+
+    private void CommitMove(Point offset)
+    {
+        if (selection == null) { MoveActiveLayer(offset); return; }
+        if (!RasterEditable()) return;
+        PixelSelection moved = MoveFloatingPixels(offset);
+        dirty = true;
+        SetSelection(moved);
+        RecordEdit("Move selected pixels");
+        if (floating != null) floating.Revision = BitmapRevision.Read(Image);
+        RenderLayers();
+        UpdateStatus();
+    }
+
     private void CancelSelectionGesture()
     {
+        if (!nudge.IsEmpty)
+        {
+            if (!endingWorkspace && !bulkRunning) { FinishNudge(); return; }
+            nudge = Point.Empty;
+            nudgeTimer.Stop();
+        }
         StopSliceGuidePlacement();
         EndCropDrag();
         bool hadCapture = selecting;
@@ -2311,12 +2484,12 @@ internal sealed partial class SindriWindow
     private void ModifySelection(SelectionChange change)
     {
         if (selection == null) return;
-        using (var options = new SelectionNumberDialog(change + " Selection", "Radius (pixels)",
-            change == SelectionChange.Feather ? featherRadius : 3, 1, 200))
+        using (var options = new LayerOptionsForm(change + " Selection"))
         {
+            var radius = options.Number("Radius (pixels)", change == SelectionChange.Feather ? featherRadius : 3, 1, 200);
             if (options.ShowDialog(this) != DialogResult.OK) return;
-            if (change == SelectionChange.Feather) featherRadius = options.Value;
-            ApplySelectionRadius(change, options.Value);
+            if (change == SelectionChange.Feather) featherRadius = (int)radius.Value;
+            ApplySelectionRadius(change, (int)radius.Value);
         }
     }
 
@@ -2329,13 +2502,16 @@ internal sealed partial class SindriWindow
 
     private void ChangeWandTolerance()
     {
-        using (var options = new SelectionNumberDialog("Magic Wand Tolerance", "Tolerance (0-255)", wandTolerance, 0, 255))
+        using (var options = new LayerOptionsForm("Magic Wand Tolerance"))
+        {
+            var tolerance = options.Number("Tolerance (0-255)", wandTolerance, 0, 255);
             if (options.ShowDialog(this) == DialogResult.OK)
             {
-                wandTolerance = options.Value;
+                wandTolerance = (int)tolerance.Value;
                 RefreshEditorChrome();
                 UpdateCanvasStatus();
             }
+        }
     }
 
     private void DeleteSelectedPixels()
@@ -2429,6 +2605,56 @@ internal sealed partial class SindriWindow
         }
     }
 
+    private static readonly string[] GradientShapeNames = { "Linear", "Radial", "Angle", "Reflected", "Diamond" };
+    private static readonly string[] GradientColorNames = { "Two colors", "Fade out", "Rainbow", "Sunset", "Ocean", "Gold", "Custom" };
+    private static readonly GradientStop[][] GradientPresets = {
+        GradientStop.Even(0xE53935, 0xFDD835, 0x43A047, 0x00ACC1, 0x1E50E5, 0x8E24AA, 0xE53935),
+        GradientStop.Even(0x2B1B4D, 0x8E2F6B, 0xF2643D, 0xFFD27A),
+        GradientStop.Even(0x04203F, 0x0B6E99, 0x47C4C1, 0xE8FBF5),
+        GradientStop.Even(0x5C3A0A, 0xC9922E, 0xFFF3B8, 0xB97C1F, 0x6B430C)
+    };
+    private GradientShape gradientShape;
+    private int gradientColors;
+    private bool gradientReversed;
+    private GradientStop[] customGradient = GradientStop.Even(0x000000, 0x808080, 0xFFFFFF);
+    private GradientBar gradientBar;
+
+    private GradientStop[] CurrentGradient()
+    {
+        GradientStop[] stops = gradientColors == 0 ? new[] { new GradientStop(0, foreground), new GradientStop(1, background) } :
+            gradientColors == 1 ? new[] { new GradientStop(0, foreground), new GradientStop(1, Color.FromArgb(0, foreground)) } :
+            gradientColors == GradientColorNames.Length - 1 ? customGradient : GradientPresets[gradientColors - 2];
+        return gradientReversed ? GradientStop.Reverse(stops) : stops;
+    }
+
+    private void AddGradientOptions()
+    {
+        Func<CanvasTool, bool> gradient = tool => tool == CanvasTool.Gradient;
+        AddToolChoice("Shape", GradientShapeNames, null, () => (int)gradientShape, value => { gradientShape = (GradientShape)value; UpdateCanvasStatus(); }, gradient);
+        AddToolChoice("Colors", GradientColorNames, null, () => gradientColors, value => { gradientColors = value; gradientBar.Invalidate(); }, gradient);
+        gradientBar = new GradientBar { Size = new Size(ToolSettingRowWidth, 38), Margin = new Padding(0, 0, 0, 6), BackColor = Color.Transparent,
+            Read = CurrentGradient,
+            PickColor = color =>
+            {
+                using (var dialog = new SindriColorPicker("Gradient Color", color, palette))
+                    return dialog.ShowDialog(this) == DialogResult.OK ? (Color?)dialog.SelectedColor : null;
+            },
+            // Changing any gradient makes it the custom one, in the direction it is shown.
+            Changed = stops =>
+            {
+                customGradient = stops;
+                gradientReversed = false;
+                if (gradientColors != GradientColorNames.Length - 1 || Image != null)
+                {
+                    gradientColors = GradientColorNames.Length - 1;
+                    RefreshToolOptions(Image != null);
+                }
+            } };
+        toolOptionList.Controls.Add(gradientBar);
+        refreshToolOptions.Add(tool => { gradientBar.Visible = gradient(tool); gradientBar.Invalidate(); });
+        AddToggleOption("Reverse", () => gradientReversed, value => { gradientReversed = value; gradientBar.Invalidate(); }, gradient);
+    }
+
     private bool DrawingToolSelected { get { return ActiveTool >= CanvasTool.Brush && ActiveTool < CanvasTool.MagneticLasso; } }
     private bool StrokeToolSelected { get { return ActiveTool == CanvasTool.Brush || ActiveTool == CanvasTool.Pencil || ActiveTool == CanvasTool.Eraser || RetouchStrokeSelected; } }
 
@@ -2480,10 +2706,11 @@ internal sealed partial class SindriWindow
                 : "Drag to mark a text box or click to place text. Double-click text to edit";
             case CanvasTool.Eyedropper: return "Click or drag to sample a color";
             case CanvasTool.Bucket: return "Paint bucket tolerance " + fillTolerance;
-            case CanvasTool.Gradient: return "Drag from foreground to background";
+            case CanvasTool.Gradient: return (gradientShape == GradientShape.Linear ? "Drag from the first color to the last" :
+                "Drag outward from the center") + ". Hold Shift for level, upright or diagonal";
             case CanvasTool.Polygon: return "Click vertices, then Enter to draw";
             case CanvasTool.Brush:
-            case CanvasTool.Pencil: return ActivePaintSettings.Size + " px, " + ActivePaintSettings.Opacity + "% opacity";
+            case CanvasTool.Pencil: return ActivePaintSettings.Size + " px, " + ActivePaintSettings.Opacity + "% opacity. Hold Shift for a straight line";
             case CanvasTool.CloneStamp:
             case CanvasTool.HealingBrush:
                 return retouchSource.HasValue ? "Paint to retouch. Alt-click to sample again." : "Click to sample, then paint.";
@@ -2492,6 +2719,9 @@ internal sealed partial class SindriWindow
             case CanvasTool.Smudge:
             case CanvasTool.Dodge:
             case CanvasTool.Burn: return brushSize + " px, " + retouchStrength + "% strength";
+            case CanvasTool.Line: return brushSize + " px, " + drawingOpacity + "% opacity. Hold Shift for level, upright or diagonal";
+            case CanvasTool.RectangleShape: return brushSize + " px, " + drawingOpacity + "% opacity. Hold Shift for a square";
+            case CanvasTool.EllipseShape: return brushSize + " px, " + drawingOpacity + "% opacity. Hold Shift for a circle";
             default: return brushSize + " px, " + drawingOpacity + "% opacity";
         }
     }
@@ -2528,34 +2758,118 @@ internal sealed partial class SindriWindow
 
     private PointF UpdateEraseLine(PointF pointer)
     {
-        PointF from = eraseLineStart.Value, to = from;
-        // The pointer often slips during a click. Until it leaves the eraser's own footprint, this is still a click.
-        double slip = Math.Min(120, Math.Max(24, brushSize * preview.Zoom)) / preview.Zoom;
-        double dx = pointer.X - from.X, dy = pointer.Y - from.Y;
-        eraseLineDragged |= dx * dx + dy * dy > slip * slip;
-        // A click continues from the end of the previous stroke.
-        if (!eraseLineDragged && currentDocument.EraseEnd.HasValue && currentDocument.EraseEndCanvas == Image.Size)
-            from = currentDocument.EraseEnd.Value;
-        else to = EraseLineEnd(from, pointer);
+        PointF from, to;
+        PlaceLine(eraseLineStart.Value, pointer, brushSize, ref eraseLineDragged,
+            currentDocument.EraseEndCanvas == Image.Size ? currentDocument.EraseEnd : null, out from, out to);
         preview.ExtendEraseLine(from, to);
         return to;
     }
 
-    private PointF EraseLineEnd(PointF start, PointF end)
+    // Decides where a line made with Shift runs. A drag draws it from the press, a click continues the previous stroke.
+    private void PlaceLine(PointF press, PointF pointer, int size, ref bool dragged, PointF? previousEnd, out PointF from, out PointF to)
+    {
+        from = to = press;
+        // The pointer often slips during a click. Until it leaves the tip's own footprint, this is still a click.
+        double slip = Math.Min(EditorUiLayout.Pixels(preview, 120), Math.Max(EditorUiLayout.Pixels(preview, 24), size * preview.Zoom)) / preview.Zoom;
+        double dx = pointer.X - press.X, dy = pointer.Y - press.Y;
+        dragged |= dx * dx + dy * dy > slip * slip;
+        if (!dragged && previousEnd.HasValue) from = previousEnd.Value;
+        else to = LineEnd(press, pointer, size);
+    }
+
+    private PointF? paintLineStart;
+    private bool paintLineDragged;
+    private int paintLineBase;
+    private PointF paintLineFrom, paintLineTo;
+    private Point paintPress;
+    // Painting a long line with a large tip takes a while. Then a plain line follows the pointer,
+    // and the real stroke replaces it when the pointer pauses or the button is released.
+    private readonly Timer paintLineTimer = new Timer { Interval = 90 };
+    private long paintLineCost;
+    private bool paintLineWaiting;
+
+    private void BeginPaintLine(PointF start, bool dragged)
+    {
+        paintLineStart = start;
+        paintLineDragged = dragged;
+        // What was drawn freely before Shift was pressed stays.
+        paintLineBase = dragged ? paintSamples.Count : 0;
+        paintLineFrom = paintLineTo = new PointF(float.NaN, float.NaN);
+        paintLineCost = 0;
+        airbrushTimer.Stop();
+        if (livePaint != null) { livePaint.Cancel(); livePaint = null; }
+    }
+
+    // The line changes with every movement, so the stroke is painted again from its fixed part.
+    private void UpdatePaintLine(PointF pointer, bool finish = false)
+    {
+        PointF from, to;
+        float pressure = finish || preview.PenPressure <= 0 ? paintSamples[paintSamples.Count - 1].Pressure : preview.PenPressure;
+        PlaceLine(paintLineStart.Value, pointer, ActivePaintSettings.Size, ref paintLineDragged,
+            currentDocument.PaintEndCanvas == Image.Size ? currentDocument.PaintEnd : null, out from, out to);
+        if (from == paintLineFrom && to == paintLineTo)
+        {
+            if (finish && paintLineWaiting) PaintLine();
+            return;
+        }
+        paintLineFrom = from; paintLineTo = to;
+        float startPressure = paintSamples[Math.Max(0, paintLineBase - 1)].Pressure;
+        paintSamples.RemoveRange(paintLineBase, paintSamples.Count - paintLineBase);
+        if (paintLineBase == 0) paintSamples.Add(new PaintSample(from, startPressure));
+        paintSamples.Add(new PaintSample(to, pressure));
+        if (finish || paintLineCost < 45) { PaintLine(); return; }
+
+        paintLineWaiting = true;
+        paintLineTimer.Stop();
+        paintLineTimer.Start();
+        brushDraft = null;
+        PaintSettings settings = ActivePaintSettings;
+        preview.SetDrawingDraft(PaintLinePath(), Color.FromArgb((foreground.A * settings.Opacity + 50) / 100, foreground), settings.Size,
+            ActiveTool == CanvasTool.Pencil, selection);
+    }
+
+    private GraphicsPath PaintLinePath()
+    {
+        var path = new GraphicsPath();
+        for (int i = 1; i < paintLineBase; i++) path.AddLine(paintSamples[i - 1].Position, paintSamples[i].Position);
+        path.AddLine(paintLineFrom, paintLineFrom == paintLineTo ? new PointF(paintLineTo.X + .001f, paintLineTo.Y) : paintLineTo);
+        return path;
+    }
+
+    private void PaintLine()
+    {
+        paintLineTimer.Stop();
+        paintLineWaiting = false;
+        var time = System.Diagnostics.Stopwatch.StartNew();
+        PaintStroke stroke = PaintStroke.Create(Image, selection, paintSamples, ActivePaintSettings,
+            ActiveTool == CanvasTool.Pencil, foreground, background, paintPress);
+        brushDraft = stroke;
+        if (stroke != null)
+        {
+            if (editingMask) stroke.ShowThroughMask(layers, activeLayer);
+            // Smoothing trails behind the pointer, so the free part first catches up with the start of the line.
+            for (int i = 0; i < paintSamples.Count; i++)
+                stroke.TraceSample(paintSamples[i], i == paintLineBase - 1 || i == paintSamples.Count - 1);
+        }
+        SetDrawingPreview(PaintLinePath(), true);
+        paintLineCost = time.ElapsedMilliseconds;
+    }
+
+    private PointF LineEnd(PointF start, PointF end, int size)
     {
         // Within two degrees of level or upright, the line becomes exactly that.
         const float nearly = .035f;
         if (Math.Abs(end.Y - start.Y) < Math.Abs(end.X - start.X) * nearly) end.Y = start.Y;
         else if (Math.Abs(end.X - start.X) < Math.Abs(end.Y - start.Y) * nearly) end.X = start.X;
         // Outside the canvas, stop along the line so that its direction stays the same.
-        float part = Math.Min(PartInside(start.X, end.X, Image.Width + brushSize), PartInside(start.Y, end.Y, Image.Height + brushSize));
+        float part = Math.Min(PartInside(start.X, end.X, Image.Width + size, size), PartInside(start.Y, end.Y, Image.Height + size, size));
         return new PointF(start.X + (end.X - start.X) * part, start.Y + (end.Y - start.Y) * part);
     }
 
-    private float PartInside(float start, float end, int limit)
+    private static float PartInside(float start, float end, int limit, int size)
     {
         if (end > limit) return (limit - start) / (end - start);
-        return end < -brushSize ? (-brushSize - start) / (end - start) : 1;
+        return end < -size ? (-size - start) / (end - start) : 1;
     }
 
     private void BeginDrawing(PointF imagePoint, Point pixel, Keys modifiers)
@@ -2588,6 +2902,7 @@ internal sealed partial class SindriWindow
                 return;
             case CanvasTool.Polygon:
                 int count = drawingPoints.Count;
+                if (count != 0) imagePoint = ConstrainDrawing(drawingPoints[count - 1], imagePoint, modifiers);
                 if (AddDrawingPoint(imagePoint) && count != 0)
                     drawingPolygonVertices.AddLine(drawingPoints[count - 1], imagePoint);
                 DrawPolygonPreview(imagePoint);
@@ -2613,7 +2928,14 @@ internal sealed partial class SindriWindow
             }
             if (IsPaintTool)
             {
+                paintPress = pixel;
                 CapturePaintSample(imagePoint);
+                if ((modifiers & Keys.Shift) != 0)
+                {
+                    BeginPaintLine(imagePoint, false);
+                    UpdatePaintLine(imagePoint);
+                    return;
+                }
                 bool backgroundStroke = ShouldProcessStroke(ActivePaintSettings.Size, 1);
                 if (backgroundStroke || editingMask || ActiveTool == CanvasTool.Brush)
                 {
@@ -2646,6 +2968,54 @@ internal sealed partial class SindriWindow
             Math.Min(Image.Height + border, Math.Max(-border, p.Y)));
     }
 
+    private PointF ConstrainDrawing(PointF start, PointF end, Keys modifiers)
+    {
+        if ((modifiers & Keys.Shift) == 0) return end;
+        if (ActiveTool == CanvasTool.RectangleShape || ActiveTool == CanvasTool.EllipseShape) return SquareEnd(start, end);
+        if (ActiveTool == CanvasTool.Line || ActiveTool == CanvasTool.Polygon)
+            return AngleEnd(PixelCenter(start), PixelCenter(end));
+        return ActiveTool == CanvasTool.Gradient ? AngleEnd(start, end) : end;
+    }
+
+    // The longer side decides. Counting whole pixels makes both sides exactly equal.
+    private static PointF SquareEnd(PointF start, PointF end)
+    {
+        double x = Math.Floor(start.X), y = Math.Floor(start.Y), dx = Math.Floor(end.X) - x, dy = Math.Floor(end.Y) - y;
+        double side = Math.Max(Math.Abs(dx), Math.Abs(dy));
+        return new PointF((float)(x + (dx < 0 ? -side : side)) + .5f, (float)(y + (dy < 0 ? -side : side)) + .5f);
+    }
+
+    // Level, upright or exactly diagonal, whichever is nearest.
+    private static PointF AngleEnd(PointF start, PointF end)
+    {
+        double dx = end.X - start.X, dy = end.Y - start.Y, wide = Math.Abs(dx), high = Math.Abs(dy);
+        const double limit = .41421356; // tan(22.5 degrees)
+        if (high <= wide * limit) return new PointF(end.X, start.Y);
+        if (wide <= high * limit) return new PointF(start.X, end.Y);
+        double side = Math.Round((wide + high) / 2);
+        return new PointF((float)(start.X + Math.Sign(dx) * side), (float)(start.Y + Math.Sign(dy) * side));
+    }
+
+    // Pressing or releasing Shift changes the shape at once, without waiting for the mouse.
+    private void RefreshConstraint(Keys modifiers)
+    {
+        if (!preview.IsHandleCreated || Image == null || bulkRunning || preview.IsPanning) return;
+        Point cursor = preview.PointToClient(Control.MousePosition);
+        if (drawingDrag && !StrokeToolSelected && !samplingColor && !resizingBrush || ActiveTool == CanvasTool.Polygon && drawingPoints.Count != 0)
+            ContinueDrawing(cursor, modifiers);
+        else if (selecting && (ActiveTool == CanvasTool.Rectangle || ActiveTool == CanvasTool.Ellipse))
+            preview.SetSelectionShape(ShapeSelectionBounds(selectionStart, ConstrainSelection(preview.ImagePoint(cursor), modifiers)), ActiveTool == CanvasTool.Ellipse);
+    }
+
+    // Shift held at the press adds to the selection. Pressed after that, it makes a square or circle.
+    private bool selectionShiftReleased;
+
+    private PointF ConstrainSelection(PointF pointer, Keys modifiers)
+    {
+        if ((modifiers & Keys.Shift) == 0) { selectionShiftReleased = true; return pointer; }
+        return selectionShiftReleased ? SquareEnd(selectionStart, pointer) : pointer;
+    }
+
     private void DrawingMove(Point client)
     {
         ContinueDrawing(client, ModifierKeys);
@@ -2661,7 +3031,8 @@ internal sealed partial class SindriWindow
             return;
         }
         PointF point = DrawingPoint(client);
-        if (ActiveTool == CanvasTool.Polygon && drawingPoints.Count != 0) DrawPolygonPreview(point);
+        if (ActiveTool == CanvasTool.Polygon && drawingPoints.Count != 0)
+            DrawPolygonPreview(ConstrainDrawing(drawingPoints[drawingPoints.Count - 1], point, modifiers));
         if (!drawingDrag) return;
         if (StrokeToolSelected)
         {
@@ -2677,6 +3048,12 @@ internal sealed partial class SindriWindow
                 UpdateEraseLine(preview.ImagePoint(client));
                 return;
             }
+            if (IsPaintTool && !paintLineStart.HasValue && (modifiers & Keys.Shift) != 0) BeginPaintLine(previous, true);
+            if (paintLineStart.HasValue)
+            {
+                UpdatePaintLine(preview.ImagePoint(client));
+                return;
+            }
             if (IsPaintTool) CapturePaintSample(point);
             if (AddDrawingPoint(point))
             {
@@ -2689,6 +3066,7 @@ internal sealed partial class SindriWindow
         }
         else
         {
+            point = ConstrainDrawing(drawingStart, point, modifiers);
             PointF key = ActiveTool == CanvasTool.Gradient ? point : PixelCenter(point);
             if (drawingPreviewPoint == key) return;
             drawingPreviewPoint = key;
@@ -2697,6 +3075,11 @@ internal sealed partial class SindriWindow
     }
 
     private void DrawingUp(Point client)
+    {
+        EndDrawing(client, ModifierKeys);
+    }
+
+    private void EndDrawing(Point client, Keys modifiers)
     {
         if (!drawingDrag) return;
         if (TryResizeBrush(client))
@@ -2736,6 +3119,13 @@ internal sealed partial class SindriWindow
                     FinishEdit(preview.EraseStroke.Commit(layerComposite), "Eraser", true);
                     return;
                 }
+                if (paintLineStart.HasValue)
+                {
+                    UpdatePaintLine(preview.ImagePoint(client), true);
+                    RememberPaintEnd(paintLineTo);
+                    if (brushDraft != null) ApplyPaintStroke();
+                    return;
+                }
                 AddDrawingPoint(end);
                 PointF[] points = drawingPoints.ToArray();
                 if (ActiveTool == CanvasTool.HealingBrush)
@@ -2751,6 +3141,7 @@ internal sealed partial class SindriWindow
                 if (IsPaintTool)
                 {
                     CapturePaintSample(end, true);
+                    RememberPaintEnd(end);
                     ApplyPaintStroke();
                     return;
                 }
@@ -2760,9 +3151,11 @@ internal sealed partial class SindriWindow
                 return;
             }
             else if (ActiveTool == CanvasTool.Gradient)
-                changed = DrawingPixels.Gradient(Image, selection, drawingStart, end, foreground, background, drawingOpacity);
+                changed = DrawingPixels.Gradient(Image, selection, drawingStart, ConstrainDrawing(drawingStart, end, modifiers),
+                    CurrentGradient(), gradientShape, drawingOpacity);
             else
             {
+                end = ConstrainDrawing(drawingStart, end, modifiers);
                 using (GraphicsPath path = DrawingShape(drawingStart, end))
                     ApplyRasterEdit(DrawingPixels.CaptureShape(Image, selection, path, foreground, brushSize,
                         drawingOpacity, fillShapes && ActiveTool != CanvasTool.Line), path.PointCount);
@@ -2800,6 +3193,12 @@ internal sealed partial class SindriWindow
         Bitmap target = Image;
         SpotHealingStroke stroke = SpotHealingStroke.Capture(target, selection, points, brushSize, brushHardness, retouchStrength);
         if (stroke != null) ProcessRasterEdit(target, stroke.Area, stroke.Pixels, stroke.Blend, "Spot Healing Brush");
+    }
+
+    private void RememberPaintEnd(PointF end)
+    {
+        currentDocument.PaintEnd = end;
+        currentDocument.PaintEndCanvas = Image.Size;
     }
 
     private void ApplyPaintStroke()
@@ -3100,6 +3499,9 @@ internal sealed partial class SindriWindow
         preview.ClearEraseStroke();
         eraseLineStart = null;
         eraseLineDragged = false;
+        paintLineStart = null;
+        paintLineTimer.Stop();
+        paintLineWaiting = false;
         resizingBrush = false;
         samplingColor = false;
         bool hadCapture = drawingDrag;
@@ -3269,10 +3671,11 @@ internal sealed class PaintStroke
     }
 
     internal static PaintStroke Create(Bitmap image, PixelSelection selection, IList<PaintSample> samples,
-        PaintSettings settings, bool pencil, Color foreground, Color background)
+        PaintSettings settings, bool pencil, Color foreground, Color background, Point? press = null)
     {
         if (samples.Count == 0 || settings.Opacity == 0 || (!pencil && settings.Flow == 0)) return null;
-        Point start = FloorPixel(samples[0].Position);
+        // A continued line starts on earlier paint, so Auto Erase looks at the pixel that was clicked.
+        Point start = press ?? FloorPixel(samples[0].Position);
         bool autoErase = pencil && settings.AutoErase && new Rectangle(Point.Empty, image.Size).Contains(start) &&
             image.GetPixel(start.X, start.Y).ToArgb() == foreground.ToArgb();
         return new PaintStroke(image, selection, settings, pencil, foreground, background, autoErase);
@@ -4020,16 +4423,32 @@ internal static class DrawingPixels
 
     internal static bool Gradient(Bitmap image, PixelSelection selection, PointF start, PointF end, Color first, Color last, int opacity)
     {
+        return Gradient(image, selection, start, end, new[] { new GradientStop(0, first), new GradientStop(1, last) }, GradientShape.Linear, opacity);
+    }
+
+    internal static bool Gradient(Bitmap image, PixelSelection selection, PointF start, PointF end, GradientStop[] stops,
+        GradientShape shape, int opacity)
+    {
         double dx = end.X - start.X, dy = end.Y - start.Y, length = dx * dx + dy * dy;
         if (length < .000001) return false;
+        double angle = Math.Atan2(dy, dx);
         Rectangle area = selection == null ? new Rectangle(Point.Empty, image.Size) : selection.Bounds;
         return Apply(image, selection, area, (x, y) => 255, (x, y) =>
         {
-            double t = Math.Min(1, Math.Max(0, ((x + .5 - start.X) * dx + (y + .5 - start.Y) * dy) / length));
-            return PickerColor.Interpolate(first, last, t);
+            double px = x + .5 - start.X, py = y + .5 - start.Y;
+            // Along the drag and across it, both measured in lengths of the drag.
+            double along = (px * dx + py * dy) / length, across = (py * dx - px * dy) / length, t;
+            switch (shape)
+            {
+                case GradientShape.Radial: t = Math.Sqrt(along * along + across * across); break;
+                case GradientShape.Angle: t = (Math.Atan2(py, px) - angle) / (2 * Math.PI); t -= Math.Floor(t); break;
+                case GradientShape.Reflected: t = Math.Abs(along); break;
+                case GradientShape.Diamond: t = Math.Abs(along) + Math.Abs(across); break;
+                default: t = along; break;
+            }
+            return GradientStop.At(stops, t);
         }, opacity, false);
     }
-
 
     internal static RasterEdit CaptureShape(Bitmap image, PixelSelection selection, GraphicsPath path,
         Color color, int size, int opacity, bool fill, bool strokeWhenFilled = false)
@@ -4167,7 +4586,8 @@ internal sealed partial class SindriWindow
         {
             SizeF layout = selectedText.LayoutSize;
             PointF handle = selectedText.ToImage(new PointF(layout.Width, layout.Height));
-            resize = Math.Abs(point.X - handle.X) * preview.Zoom <= 8 && Math.Abs(point.Y - handle.Y) * preview.Zoom <= 8;
+            int reach = EditorUiLayout.Pixels(preview, 8);
+            resize = Math.Abs(point.X - handle.X) * preview.Zoom <= reach && Math.Abs(point.Y - handle.Y) * preview.Zoom <= reach;
             if (resize) hit = selectedText;
         }
         if (hit == null)
@@ -4213,7 +4633,7 @@ internal sealed partial class SindriWindow
             PointF end = preview.ImagePoint(client);
             Rectangle area = SelectionBounds(textStart, end);
             if (area.Width < 8 || area.Height < 2 ||
-                Math.Max(Math.Abs(end.X - textStart.X), Math.Abs(end.Y - textStart.Y)) * preview.Zoom < 4)
+                Math.Max(Math.Abs(end.X - textStart.X), Math.Abs(end.Y - textStart.Y)) * preview.Zoom < EditorUiLayout.Pixels(preview, 4))
                 area = Rectangle.Empty;
             if (area == textArea) return;
             textArea = area;
@@ -4396,7 +4816,7 @@ internal sealed partial class SindriWindow
     private StoneNumericUpDown TextNumber(string caption, int minimum, int maximum)
     {
         var field = new StoneNumericUpDown { Minimum = minimum, Maximum = maximum,
-            DecimalPlaces = 1, Width = ToolSettingNumberWidth, AccessibleName = caption };
+            DecimalPlaces = 1, Width = 72, AccessibleName = caption };
         AddTextControl(CreateToolSettingRow(caption, field));
         return field;
     }
@@ -4898,31 +5318,6 @@ internal sealed class TextProject : IDisposable
     }
 }
 
-internal sealed class SelectionNumberDialog : StoneDialog
-{
-    private readonly StoneNumericUpDown number;
-    internal int Value { get { return (int)number.Value; } }
-
-    internal SelectionNumberDialog(string title, string label, int value, int min, int max)
-    {
-        Text = title; StartPosition = FormStartPosition.CenterParent;
-        FormBorderStyle = FormBorderStyle.FixedDialog;
-        MaximizeBox = MinimizeBox = ShowInTaskbar = false;
-        AutoSize = true; AutoSizeMode = AutoSizeMode.GrowAndShrink;
-        number = new StoneNumericUpDown { Minimum = min, Maximum = max, Value = value, Width = 90 };
-        var body = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Top, Padding = new Padding(12) };
-        body.Controls.Add(new Label { Text = label, AutoSize = true, Anchor = AnchorStyles.Left });
-        body.Controls.Add(number);
-        var actions = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Top, FlowDirection = FlowDirection.RightToLeft, Padding = new Padding(8) };
-        var ok = new Button { Text = "Apply", DialogResult = DialogResult.OK };
-        var cancel = new Button { Text = "Cancel", DialogResult = DialogResult.Cancel };
-        actions.Controls.Add(cancel);
-        actions.Controls.Add(ok);
-        Controls.Add(actions);
-        Controls.Add(body);
-        AcceptButton = ok; CancelButton = cancel;
-    }
-}
 internal sealed class PixelSelection
 {
     internal readonly int Width, Height;
@@ -5112,8 +5507,10 @@ internal sealed class PixelSelection
         SelectionChange operation, int radius)
     {
         bool average = operation == SelectionChange.Feather, maximum = operation == SelectionChange.Expand;
+        PixelWork.Blocks(length, lines, (start, end) =>
+        {
         var deque = average ? null : new int[length + 2 * radius];
-        for (int line = 0; line < lines; line++)
+        for (int line = start; line < end; line++)
         {
             int origin = line * spacing, first = 0, last = 0, sum = 0;
             for (int i = -radius; i < length + radius; i++)
@@ -5137,6 +5534,7 @@ internal sealed class PixelSelection
                     Sample(input, origin, step, length, deque[first]));
             }
         }
+        });
     }
 
     private static int Sample(byte[] input, int origin, int step, int length, int position)
@@ -6626,7 +7024,14 @@ internal sealed class CurveEditor : Control
         Invalidate();
     }
 
-    private Rectangle Graph { get { return new Rectangle(11, 10, Math.Max(1, Width - 22), Math.Max(1, Height - 20)); } }
+    private Rectangle Graph
+    {
+        get
+        {
+            int x = EditorUiLayout.Pixels(this, 11), y = EditorUiLayout.Pixels(this, 10);
+            return new Rectangle(x, y, Math.Max(1, Width - 2 * x), Math.Max(1, Height - 2 * y));
+        }
+    }
 
     private PointF ScreenPoint(Point point)
     {
@@ -6664,11 +7069,12 @@ internal sealed class CurveEditor : Control
         var plot = new PointF[256];
         for (int i = 0; i < plot.Length; i++) plot[i] = ScreenPoint(new Point(i, curve[i]));
         e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-        using (var pen = new Pen(Color.White, 1.5f)) e.Graphics.DrawLines(pen, plot);
+        using (var pen = new Pen(Color.White, 1.5f * EditorUiLayout.ScaleOf(this))) e.Graphics.DrawLines(pen, plot);
+        int dot = EditorUiLayout.Pixels(this, 4);
         for (int i = 0; i < points.Count; i++)
         {
             PointF p = ScreenPoint(points[i]);
-            e.Graphics.FillEllipse(i == active ? Brushes.LightSkyBlue : Brushes.White, p.X - 4, p.Y - 4, 8, 8);
+            e.Graphics.FillEllipse(i == active ? Brushes.LightSkyBlue : Brushes.White, p.X - dot, p.Y - dot, 2 * dot, 2 * dot);
         }
     }
 
@@ -6723,10 +7129,11 @@ internal sealed class CurveEditor : Control
 
     private int HitPoint(Point p)
     {
+        int reach = EditorUiLayout.Pixels(this, 7);
         for (int i = 0; i < points.Count; i++)
         {
             PointF screen = ScreenPoint(points[i]);
-            if (Math.Abs(screen.X - p.X) <= 7 && Math.Abs(screen.Y - p.Y) <= 7) return i;
+            if (Math.Abs(screen.X - p.X) <= reach && Math.Abs(screen.Y - p.Y) <= reach) return i;
         }
         return -1;
     }
@@ -8050,6 +8457,16 @@ internal sealed partial class SindriWindow
     {
         if (activeLayer == null) return;
         EditorLayer copy = activeLayer.Duplicate();
+        DocumentHistory.Entry recorded = currentDocument.History.Current;
+        if (recorded != null && recorded.Content.Packed != null)
+            foreach (var pair in System.Linq.Enumerable.Zip(LayerCompositor.Enumerate(new[] { activeLayer }), LayerCompositor.Enumerate(new[] { copy }),
+                (from, to) => new[] { from, to }))
+            {
+                recorded.Content.Packed.Share(pair[0].Raster, pair[1].Raster);
+                recorded.Content.Packed.Share(pair[0].Mask, pair[1].Mask);
+                recorded.Content.Packed.Share(pair[0].OverflowRaster, pair[1].OverflowRaster);
+                recorded.Content.Packed.Share(pair[0].OverflowMask, pair[1].OverflowMask);
+            }
         copy.Name += " copy";
         var siblings = Siblings(activeLayer);
         copy.Parent = activeLayer.Parent;
@@ -8556,7 +8973,10 @@ internal sealed class LayerOptionsForm : StoneDialog
     }
 
     internal TextBox Input(string label, string value) { return Add(label, new TextBox { Text = value, MaxLength = 100 }); }
-    internal StoneNumericUpDown Number(string label, int value) { return Add(label, new StoneNumericUpDown { Minimum = 0, Maximum = 100, Value = value }); }
+    internal StoneNumericUpDown Number(string label, int value, int minimum = 0, int maximum = 100)
+    {
+        return Add(label, new StoneNumericUpDown { Minimum = minimum, Maximum = maximum, Value = value });
+    }
     internal StoneChoiceBox Choose(string label, string[] values, int index)
     {
         var input = Add(label, new StoneChoiceBox(5));
@@ -8725,7 +9145,7 @@ internal sealed class LayerTransformView : EditorScaledForm
     private int Hit(Point p)
     {
         for (int i = 8; i >= 0; i--)
-            if (Math.Abs(p.X - handles[i].X) <= grip + 2 && Math.Abs(p.Y - handles[i].Y) <= grip + 2) return i;
+            if (Math.Abs(p.X - handles[i].X) <= grip * 1.4f && Math.Abs(p.Y - handles[i].Y) <= grip * 1.4f) return i;
         return ((RectangleF)source).Contains(Map.Inverse().Point(ImagePoint(p))) ? 9 : -1;
     }
 
@@ -8811,8 +9231,9 @@ internal sealed class LayerTransformView : EditorScaledForm
         g.PixelOffsetMode = PixelOffsetMode.Default;
         g.SmoothingMode = SmoothingMode.AntiAlias;
         var corners = new[] { handles[0], handles[2], handles[4], handles[6] };
-        using (var outline = new Pen(Color.FromArgb(190, Color.Black), 3))
-        using (var edge = new Pen(EditorTheme.Ink, 1))
+        float line = EditorUiLayout.ScaleOf(this);
+        using (var outline = new Pen(Color.FromArgb(190, Color.Black), 3 * line))
+        using (var edge = new Pen(EditorTheme.Ink, line))
         using (var fill = new SolidBrush(EditorTheme.Input))
         {
             foreach (Pen pen in new[] { outline, edge })
@@ -8832,7 +9253,7 @@ internal sealed class LayerTransformView : EditorScaledForm
         string hint = string.Format("{0:0} × {1:0} px     •     Zoom {2:0.##}%     •     Enter to apply     •     Esc to cancel",
             width, height, scale * 100);
         TextRenderer.DrawText(g, hint, Font,
-            new Rectangle(0, Height - Font.Height - 10, Width, Font.Height + 6), EditorTheme.Ink,
+            new Rectangle(0, Height - Font.Height - (int)(2 * grip), Width, Font.Height + (int)grip), EditorTheme.Ink,
             EditorTheme.Canvas, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
     }
 }
@@ -9378,6 +9799,21 @@ internal sealed class LayerProject : IDisposable
 
     internal static void Save(string path, Size size, System.Collections.Generic.List<EditorLayer> layers, EditorLayer active, string recoveryTitle = null, string recoverySource = null)
     {
+        // Packing the pictures takes nearly all the time, so all processors share it.
+        var pictures = new List<Bitmap>();
+        foreach (EditorLayer layer in LayerCompositor.Enumerate(layers))
+            foreach (Bitmap bitmap in new[] { layer.Mask, layer.OverflowMask, layer.Raster, layer.OverflowRaster })
+                if (bitmap != null && !pictures.Contains(bitmap)) pictures.Add(bitmap);
+        var packed = new System.Collections.Concurrent.ConcurrentDictionary<Bitmap, byte[]>();
+        System.Threading.Tasks.Parallel.ForEach(pictures, bitmap =>
+        {
+            using (var buffer = new MemoryStream())
+            using (var writer = new BinaryWriter(buffer))
+            {
+                WriteBitmap(writer, bitmap);
+                packed[bitmap] = buffer.ToArray();
+            }
+        });
         ImageFiles.WriteAtomically(path, temporary =>
         {
             using (var writer = new BinaryWriter(File.Create(temporary)))
@@ -9387,7 +9823,7 @@ internal sealed class LayerProject : IDisposable
                 writer.Write(size.Width); writer.Write(size.Height);
                 var all = new System.Collections.Generic.List<EditorLayer>(LayerCompositor.Enumerate(layers));
                 writer.Write(all.IndexOf(active));
-                WriteLayers(writer, layers);
+                WriteLayers(writer, layers, (output, bitmap) => output.Write(packed[bitmap]));
             }
         });
     }
@@ -9585,6 +10021,7 @@ internal sealed partial class SindriWindow
     private void MoveActiveLayer(Point offset)
     {
         if (!LayerEditable() || System.Linq.Enumerable.Any(LayerCompositor.Enumerate(new[] { activeLayer }), layer => layer.IsLocked)) return;
+        afterNudge = null;
         var target = new[] { activeLayer };
         Size size = canvasSize;
         Action<TextObject> shift = text =>
@@ -9596,6 +10033,9 @@ internal sealed partial class SindriWindow
         {
             ClearRetouchSource();
             LayerChangedNamed("Move layer");
+            Action waiting = afterNudge;
+            afterNudge = null;
+            if (waiting != null) BeginInvoke(new Action(() => RunFileAction(waiting)));
         };
         if (ShouldProcessAsync)
         {
@@ -9912,7 +10352,7 @@ internal sealed class SindriColorPicker : StoneDialog
 
     private static FlowLayoutPanel PaletteRow(bool scroll)
     {
-        return new BufferedFlowPanel { Width = 510, Height = scroll ? 57 : 28, Dock = DockStyle.Fill,
+        return new BufferedFlowPanel { Width = 510, Height = scroll ? 57 : 31,
             AutoScroll = scroll, WrapContents = scroll, Margin = new Padding(0) };
     }
 
@@ -10216,7 +10656,14 @@ internal sealed class ColorPlane : Control
         hue = h; saturation = s; value = v; Invalidate();
     }
 
-    private Rectangle BoundsInset { get { return new Rectangle(4, 4, Math.Max(1, Width - 8), Math.Max(1, Height - 8)); } }
+    private Rectangle BoundsInset
+    {
+        get
+        {
+            int inset = EditorUiLayout.Pixels(this, 4);
+            return new Rectangle(inset, inset, Math.Max(1, Width - 2 * inset), Math.Max(1, Height - 2 * inset));
+        }
+    }
 
     protected override void OnPaint(PaintEventArgs e)
     {
@@ -10231,8 +10678,7 @@ internal sealed class ColorPlane : Control
         }
         e.Graphics.DrawRectangle(SystemPens.ControlDark, bounds);
         float x = bounds.Left + (float)saturation * (bounds.Width - 1), y = bounds.Top + (float)(1 - value) * (bounds.Height - 1);
-        using (var outline = new Pen(Color.Black, 3)) e.Graphics.DrawEllipse(outline, x - 5, y - 5, 10, 10);
-        e.Graphics.DrawEllipse(Pens.White, x - 5, y - 5, 10, 10);
+        PickerColor.DrawMarker(this, e.Graphics, x, y);
         if (Focused) ControlPaint.DrawFocusRectangle(e.Graphics, ClientRectangle);
     }
 
@@ -10352,8 +10798,7 @@ internal sealed class ColorWheel : Control
         float x = origin.X + (size - 1) / 2f + (float)(Math.Cos(angle) * size * .4375);
         float y = origin.Y + (size - 1) / 2f - (float)(Math.Sin(angle) * size * .4375);
         e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-        using (var outline = new Pen(Color.Black, 3)) e.Graphics.DrawEllipse(outline, x - 5, y - 5, 10, 10);
-        e.Graphics.DrawEllipse(Pens.White, x - 5, y - 5, 10, 10);
+        PickerColor.DrawMarker(this, e.Graphics, x, y);
         if (Focused) ControlPaint.DrawFocusRectangle(e.Graphics, ClientRectangle);
     }
 
@@ -10483,6 +10928,13 @@ internal sealed class ColorWheel : Control
 
 internal static class PickerColor
 {
+    internal static void DrawMarker(Control owner, Graphics graphics, float x, float y)
+    {
+        float scale = EditorUiLayout.ScaleOf(owner), radius = 5 * scale;
+        using (var outline = new Pen(Color.Black, 3 * scale)) graphics.DrawEllipse(outline, x - radius, y - radius, 2 * radius, 2 * radius);
+        using (var ring = new Pen(Color.White, scale)) graphics.DrawEllipse(ring, x - radius, y - radius, 2 * radius, 2 * radius);
+    }
+
     internal static Color FromHsv(double hue, double saturation, double value, int alpha)
     {
         hue = (hue % 360 + 360) % 360;
@@ -10906,6 +11358,7 @@ internal sealed partial class SindriWindow
                 RunFileAction(DeleteSlice);
             return true;
         }
+        if (NudgeKey(keys)) return true;
         return ProcessToolShortcut(message, keys) || base.ProcessCmdKey(ref message, keys);
     }
 
@@ -11013,6 +11466,51 @@ internal sealed partial class SindriWindow
         dirty = revision != currentDocument.SavedRevision;
         CaptureDocument();
         RefreshHistory();
+        TidyMemoryLater();
+    }
+
+    // Large pictures leave used buffers behind that .NET would otherwise keep for a long time.
+    // They are released once nothing has been edited for a moment.
+    private Timer tidyTimer;
+    private bool tidying;
+    private long tidiedBytes;
+    private const long WorthTidying = 512L * 1024 * 1024;
+
+    private void TidyMemoryLater()
+    {
+        if (tidyTimer == null)
+        {
+            tidyTimer = new Timer { Interval = 3000 };
+            tidyTimer.Tick += delegate { TidyMemory(); };
+            Disposed += delegate { tidyTimer.Dispose(); };
+        }
+        tidyTimer.Stop();
+        tidyTimer.Start();
+    }
+
+    private async void TidyMemory()
+    {
+        // Wait for the next quiet moment while something is still being drawn or computed.
+        if (tidying || drawingDrag || selecting || textDrag || bulkRunning || composingLayers) return;
+        tidyTimer.Stop();
+        if (UsedMemory() < tidiedBytes + WorthTidying) return;
+        tidying = true;
+        try
+        {
+            await System.Threading.Tasks.Task.Run(() =>
+            {
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                GC.Collect();
+            });
+            tidiedBytes = UsedMemory();
+        }
+        finally { tidying = false; }
+    }
+
+    private static long UsedMemory()
+    {
+        using (var process = System.Diagnostics.Process.GetCurrentProcess()) return process.PrivateMemorySize64;
     }
 
     private void ChangeSelection(PixelSelection next, string title)
@@ -11120,6 +11618,12 @@ internal sealed partial class SindriWindow
 
     private void CloseWorkspace(FormClosingEventArgs e)
     {
+        if (!nudge.IsEmpty && e.CloseReason != CloseReason.WindowsShutDown)
+        {
+            RunFileAction(() => { });
+            // Let a large layer finish moving. The window closes right after.
+            if (bulkRunning) { closeAfterWork = true; e.Cancel = true; return; }
+        }
         if (exportingImage && e.CloseReason != CloseReason.WindowsShutDown)
         {
             closeAfterExport = true;
@@ -11364,6 +11868,10 @@ internal sealed partial class SindriWindow
             writer.Write((byte)eraserMode);
             KeepToolSettings();
             foreach (int[] group in toolSettings) foreach (int value in group) writer.Write(value);
+            writer.Write(cropRatio); writer.Write(cropTurned); writer.Write(customCropRatio.Width); writer.Write(customCropRatio.Height);
+            writer.Write((int)gradientShape); writer.Write(gradientColors); writer.Write(gradientReversed);
+            writer.Write(customGradient.Length);
+            foreach (GradientStop stop in customGradient) { writer.Write(stop.Position); writer.Write(stop.Color.ToArgb()); }
             return stream.ToArray();
         }
     }
@@ -11411,6 +11919,24 @@ internal sealed partial class SindriWindow
                     Math.Max(1, Math.Min(500, separate ? reader.ReadInt32() : brushSize)),
                     Math.Max(0, Math.Min(100, separate ? reader.ReadInt32() : brushHardness)),
                     Math.Max(1, Math.Min(100, separate ? reader.ReadInt32() : drawingOpacity)) };
+            if (reader.BaseStream.Position < reader.BaseStream.Length)
+            {
+                cropRatio = Math.Max(0, Math.Min(CropRatios.Length - 1, reader.ReadInt32()));
+                cropTurned = reader.ReadBoolean();
+                customCropRatio = new Size(Math.Max(1, Math.Min(9999, reader.ReadInt32())), Math.Max(1, Math.Min(9999, reader.ReadInt32())));
+                gradientShape = (GradientShape)Math.Max(0, Math.Min(GradientShapeNames.Length - 1, reader.ReadInt32()));
+                gradientColors = Math.Max(0, Math.Min(GradientColorNames.Length - 1, reader.ReadInt32()));
+                gradientReversed = reader.ReadBoolean();
+                var stops = new GradientStop[Math.Max(2, Math.Min(GradientBar.MostStops, reader.ReadInt32()))];
+                double least = 0;
+                for (int i = 0; i < stops.Length; i++)
+                {
+                    double position = reader.ReadDouble();
+                    least = position > least ? Math.Min(1, position) : least;
+                    stops[i] = new GradientStop(least, Color.FromArgb(reader.ReadInt32()));
+                }
+                customGradient = stops;
+            }
             toolSettingsGroup = -1;
             if (tool >= 0 && tool < selectionTools.Items.Count) selectionTools.SelectedIndex = tool;
             SwitchToolSettings();
@@ -11631,6 +12157,8 @@ internal sealed class DocumentHistory : IDisposable
         private FileStream file;
         private long offset;
         internal readonly int Length;
+        // Blocks can be shared by several layers and places, but use memory only once.
+        internal bool Tracked;
         internal Tile(byte[] bytes) { data = bytes; Length = bytes.Length; }
 
         internal void Spill(FileStream stream)
@@ -11638,6 +12166,7 @@ internal sealed class DocumentHistory : IDisposable
             lock (this)
             lock (stream)
             {
+                if (data == null) return;
                 offset = stream.Seek(0, SeekOrigin.End);
                 stream.Write(data, 0, Length);
                 file = stream;
@@ -11716,6 +12245,8 @@ internal sealed class DocumentHistory : IDisposable
             try
             {
                 int columns = (Size.Width + Edge - 1) / Edge;
+                // Areas of one color, common in masks and fills, share one block.
+                var plain = new System.Collections.Concurrent.ConcurrentDictionary<long, Tile>();
                 PixelWork.Blocks(Edge * Edge, Tiles.Length, (first, last) =>
                 {
                     byte[] scratch = null;
@@ -11738,8 +12269,13 @@ internal sealed class DocumentHistory : IDisposable
                         if (memcmp(bytes, old == null ? Blank : old.Read(), (UIntPtr)length) == 0) Tiles[i] = old;
                         else if (old == null || memcmp(bytes, Blank, (UIntPtr)length) != 0)
                         {
+                            int same = 4;
+                            while (same < length && bytes[same] == bytes[same - 4]) same++;
+                            long key = same < length ? 0 : (long)BitConverter.ToInt32(bytes, 0) << 32 | (uint)length;
+                            if (same == length && plain.TryGetValue(key, out Tiles[i])) continue;
                             if (bytes.Length != length) Array.Resize(ref bytes, length);
                             Tiles[i] = new Tile(bytes);
+                            if (same == length) Tiles[i] = plain.GetOrAdd(key, Tiles[i]);
                             scratch = null;
                         }
                     }
@@ -11781,6 +12317,14 @@ internal sealed class DocumentHistory : IDisposable
                 });
                 Description = buffer.ToArray();
             }
+        }
+
+        // An exact copy uses the pixels that the history already has.
+        internal void Share(Bitmap from, Bitmap to)
+        {
+            Source old;
+            if (from == null || to == null || !sources.TryGetValue(from, out old) || old.Stamp != BitmapRevision.Read(from)) return;
+            sources.GetValue(to, key => new Source { Stamp = BitmapRevision.Read(to), Plane = old.Plane });
         }
 
         internal List<EditorLayer> Restore(Size size)
@@ -11939,29 +12483,72 @@ internal sealed class DocumentHistory : IDisposable
 
     internal DocumentHistory(long memoryBudget = Budget) { budget = memoryBudget; }
 
+    // Older blocks move to disk in the background. Until then they are still read from memory.
+    private readonly System.Collections.Concurrent.ConcurrentQueue<Tile> leaving = new System.Collections.Concurrent.ConcurrentQueue<Tile>(),
+        kept = new System.Collections.Concurrent.ConcurrentQueue<Tile>();
+    private long leavingBytes;
+    private int spilling;
+    private const long MostLeaving = 768L * 1024 * 1024;
+
     internal void Track(Tile tile)
     {
-        resident.Enqueue(new KeyValuePair<WeakReference, int>(new WeakReference(tile), tile.Length));
-        residentBytes += tile.Length;
+        Tile returned;
+        // The disk refused these before. Try again with the next edit.
+        while (kept.TryDequeue(out returned)) Enlist(returned);
+        if (tile.Tracked) return;
+        tile.Tracked = true;
+        Enlist(tile);
         while (residentBytes > budget && resident.Count > 0)
         {
             var oldest = resident.Peek().Key.Target as Tile;
-            if (oldest != null)
+            residentBytes -= resident.Dequeue().Value;
+            if (oldest == null) continue;
+            System.Threading.Interlocked.Add(ref leavingBytes, oldest.Length);
+            leaving.Enqueue(oldest);
+            StartSpill();
+        }
+        // A slow disk must not let the waiting blocks fill the memory.
+        while (System.Threading.Interlocked.Read(ref leavingBytes) > MostLeaving) System.Threading.Thread.Sleep(5);
+    }
+
+    private void Enlist(Tile tile)
+    {
+        resident.Enqueue(new KeyValuePair<WeakReference, int>(new WeakReference(tile), tile.Length));
+        residentBytes += tile.Length;
+    }
+
+    private void StartSpill()
+    {
+        if (System.Threading.Interlocked.CompareExchange(ref spilling, 1, 0) == 0) System.Threading.Tasks.Task.Run((Action)SpillLeaving);
+    }
+
+    private void SpillLeaving()
+    {
+        Tile tile;
+        bool refused = false;
+        while (leaving.TryDequeue(out tile))
+        {
+            try
             {
-                try
+                if (!refused)
                 {
                     if (spool == null || spool.Length >= 64L * 1024 * 1024)
                         spool = new FileStream(Path.Combine(Path.GetTempPath(), "sindri-" + Guid.NewGuid().ToString("N") + ".undo"),
                             FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 4096,
                             FileOptions.DeleteOnClose | FileOptions.RandomAccess);
-                    oldest.Spill(spool);
+                    tile.Spill(spool);
                 }
-                catch (IOException) { break; }
-                catch (UnauthorizedAccessException) { break; }
             }
-            residentBytes -= resident.Dequeue().Value;
+            catch (IOException) { refused = true; }
+            catch (UnauthorizedAccessException) { refused = true; }
+            if (refused) kept.Enqueue(tile);
+            System.Threading.Interlocked.Add(ref leavingBytes, -tile.Length);
         }
+        System.Threading.Interlocked.Exchange(ref spilling, 0);
+        // A block can arrive after the last look and before this worker is marked as finished.
+        if (!leaving.IsEmpty) StartSpill();
     }
+
     internal long Generation { get; private set; }
     internal int Index { get; private set; }
     internal int Count { get { return entries.Count; } }
@@ -12021,8 +12608,8 @@ internal sealed class DocumentHistory : IDisposable
 internal sealed class EditingDocument : IDisposable
 {
     // Where the Eraser last stopped, for Shift+click.
-    internal PointF? EraseEnd;
-    internal Size EraseEndCanvas;
+    internal PointF? EraseEnd, PaintEnd;
+    internal Size EraseEndCanvas, PaintEndCanvas;
     internal System.Collections.Generic.List<EditorLayer> Layers = new System.Collections.Generic.List<EditorLayer>();
     internal DocumentHistory History = new DocumentHistory();
     internal string RecoveryId = Guid.NewGuid().ToString("N");
@@ -13252,7 +13839,7 @@ internal sealed partial class CanvasView : Control
     private void InvalidateRetouchMarker(Point? marker)
     {
         if (image != null && marker.HasValue)
-            InvalidateOverlayPixels(ProjectDamage(new Rectangle(marker.Value, new Size(1, 1)), 8));
+            InvalidateOverlayPixels(ProjectDamage(new Rectangle(marker.Value, new Size(1, 1)), Px(8)));
     }
     internal Bitmap ColorPreview, LayerComposite;
     internal bool WaitingForComposite;
@@ -13475,15 +14062,15 @@ internal sealed partial class CanvasView : Control
         if (!WaitingForComposite) DrawRaster(graphics, bounds, localSource);
     }
 
-    private static void DrawSampleMarker(Graphics graphics, float x, float y)
+    private void DrawSampleMarker(Graphics graphics, float x, float y)
     {
-        using (var outline = new Pen(Color.Black, 3))
-        {
-            graphics.DrawLine(outline, x - 6, y, x + 6, y);
-            graphics.DrawLine(outline, x, y - 6, x, y + 6);
-        }
-        graphics.DrawLine(Pens.White, x - 6, y, x + 6, y);
-        graphics.DrawLine(Pens.White, x, y - 6, x, y + 6);
+        int arm = Px(6);
+        foreach (Color color in new[] { Color.Black, Color.White })
+            using (var pen = new Pen(color, (color == Color.Black ? 3 : 1) * UiScale))
+            {
+                graphics.DrawLine(pen, x - arm, y, x + arm, y);
+                graphics.DrawLine(pen, x, y - arm, x, y + arm);
+            }
     }
 
     private LayerDragPreview movingLayerPreview;
@@ -13601,8 +14188,8 @@ internal sealed partial class CanvasView : Control
             PointF point = item.ToImage(corners[i]);
             corners[i] = new PointF(imageBounds.X + point.X * scale, imageBounds.Y + point.Y * scale);
         }
-        using (var dark = new Pen(Color.Black, 2))
-        using (var light = new Pen(Color.White, 1) { DashStyle = DashStyle.Dash })
+        using (var dark = new Pen(Color.Black, 2 * UiScale))
+        using (var light = new Pen(Color.White, UiScale) { DashStyle = DashStyle.Dash })
         {
             graphics.DrawPolygon(dark, corners);
             graphics.DrawPolygon(light, corners);
@@ -13616,10 +14203,16 @@ internal sealed partial class CanvasView : Control
                 }
                 return;
             }
-            var grip = new RectangleF(corners[2].X - 4, corners[2].Y - 4, 8, 8);
-            graphics.FillRectangle(Brushes.White, grip);
-            graphics.DrawRectangle(Pens.Black, grip.X, grip.Y, grip.Width, grip.Height);
+            DrawGrip(graphics, corners[2], Brushes.White);
         }
+    }
+
+    private void DrawGrip(Graphics graphics, PointF center, Brush fill)
+    {
+        int half = Px(4);
+        var grip = new RectangleF(center.X - half, center.Y - half, 2 * half, 2 * half);
+        graphics.FillRectangle(fill, grip);
+        using (var edge = new Pen(Color.Black, UiScale)) graphics.DrawRectangle(edge, grip.X, grip.Y, grip.Width, grip.Height);
     }
 
     private void DrawSelection(Graphics graphics, GraphicsPath path, Point offset)
@@ -13630,8 +14223,8 @@ internal sealed partial class CanvasView : Control
         try
         {
             using (var matrix = new Matrix(scale, 0, 0, scale, (float)viewport.Left + offset.X * scale, (float)viewport.Top + offset.Y * scale))
-            using (var shadow = new Pen(Color.Black, 2 / scale))
-            using (var dashes = new Pen(Color.White, 1 / scale) { DashPattern = new[] { 4f, 4f } })
+            using (var shadow = new Pen(Color.Black, 2 * UiScale / scale))
+            using (var dashes = new Pen(Color.White, UiScale / scale) { DashPattern = new[] { 4f, 4f } })
             {
                 graphics.Transform = matrix;
                 graphics.PixelOffsetMode = PixelOffsetMode.Default;
@@ -13932,7 +14525,9 @@ internal sealed partial class CanvasView
         InvalidateDrawingDraft();
         if (drawingDraft != null) drawingDraft.Dispose();
         drawingDraft = path;
-        if (activeBrush != null) Invalidate();
+        // A replaced stroke needs only its overlay drawn again. The picture below has not changed.
+        if (activeBrush != null && brush != null && image != null) InvalidateOverlay(new RectangleF(PointF.Empty, image.Size));
+        else if (activeBrush != null) Invalidate();
         activeBrush = brush;
         if (brush != null) brushRefresh.Start();
         drawingDraftSelection = selection;
@@ -14239,7 +14834,7 @@ internal sealed partial class CanvasView
             ToolFootprint tip = footprint.Mirror(axes, image.Size);
             PointF center = FootprintCenter(tip);
             // Bound rotated tips and leave room for the point marker and anti-aliased edges.
-            float radius = Math.Max(5, (float)(Math.Sqrt(tip.Width * tip.Width + tip.Height * tip.Height) * viewport.Scale / 2)) + 3;
+            float radius = Math.Max(5 * UiScale, (float)(Math.Sqrt(tip.Width * tip.Width + tip.Height * tip.Height) * viewport.Scale / 2)) + 3 * UiScale;
             InvalidateOverlayPixels(Rectangle.Intersect(ClientRectangle, Rectangle.Ceiling(
                 RectangleF.FromLTRB((float)Math.Floor(center.X - radius), (float)Math.Floor(center.Y - radius),
                     center.X + radius, center.Y + radius))));
@@ -14260,6 +14855,8 @@ internal sealed partial class CanvasView
         {
             graphics.SmoothingMode = SmoothingMode.AntiAlias;
             graphics.PixelOffsetMode = PixelOffsetMode.Default;
+            footprintOutline.Width = 2.5f * UiScale;
+            footprintHighlight.Width = UiScale;
             for (int axes = 0; axes <= toolFootprint.Symmetry; axes++)
             {
                 if ((axes & toolFootprint.Symmetry) != axes) continue;
@@ -14280,12 +14877,13 @@ internal sealed partial class CanvasView
         finally { graphics.Restore(saved); }
     }
 
-    private static void DrawFootprint(Graphics graphics, Pen pen, bool rectangular, float width, float height)
+    private void DrawFootprint(Graphics graphics, Pen pen, bool rectangular, float width, float height)
     {
-        if (Math.Max(width, height) < 5)
+        if (Math.Max(width, height) < Px(5))
         {
-            graphics.DrawLine(pen, -4, 0, 4, 0);
-            graphics.DrawLine(pen, 0, -4, 0, 4);
+            int arm = Px(4);
+            graphics.DrawLine(pen, -arm, 0, arm, 0);
+            graphics.DrawLine(pen, 0, -arm, 0, arm);
         }
         else if (rectangular)
             graphics.DrawRectangle(pen, -width / 2, -height / 2, width, height);
@@ -14315,9 +14913,13 @@ internal sealed partial class CanvasView
         Invalidate();
     }
 
+    // Handles, outlines and markers keep the same visible size on every display.
+    private float UiScale { get { return EditorUiLayout.ScaleOf(this); } }
+    private int Px(int value) { return EditorUiLayout.Pixels(this, value); }
+
     private void InvalidateOverlay(RectangleF imageBounds)
     {
-        InvalidateOverlayPixels(ProjectDamage(imageBounds, 4));
+        InvalidateOverlayPixels(ProjectDamage(imageBounds, Px(4)));
     }
 
     private void InvalidateLasso(RectangleF bounds)
@@ -14325,7 +14927,7 @@ internal sealed partial class CanvasView
         // GDI+ can shift dash pixels where a clipped line meets the rest of the figure.
         // Repaint the outline bounds from the retained image, including its sharp joins.
         if (lassoPath.PointCount != 0) bounds = RectangleF.Union(lassoBounds, bounds);
-        InvalidateOverlayPixels(ProjectDamage(bounds, 24));
+        InvalidateOverlayPixels(ProjectDamage(bounds, Px(24)));
     }
 
     private Rectangle ProjectDamage(RectangleF imageBounds, int fringe)
@@ -14360,7 +14962,7 @@ internal sealed partial class CanvasView
         InvalidateOverlayPixels(dirty);
     }
 
-    internal void InvalidateTextHandles(Rectangle imageBounds) { InvalidateOverlayPixels(ProjectDamage(imageBounds, 8)); }
+    internal void InvalidateTextHandles(Rectangle imageBounds) { InvalidateOverlayPixels(ProjectDamage(imageBounds, Px(8))); }
 
     private void InvalidateOverlayPixels(Rectangle pixels)
     {
@@ -14470,11 +15072,12 @@ internal sealed partial class CanvasView
     {
         if (!CropBounds.HasValue) return Point.Empty;
         RectangleF r = ProjectSlice(CropBounds.Value);
-        if (!RectangleF.Inflate(r, 7, 7).Contains(client)) return Point.Empty;
-        int x = Math.Abs(client.X - r.Left) <= 7 && client.X <= r.Left + r.Width / 2 ? -1 :
-            Math.Abs(client.X - r.Right) <= 7 ? 1 : 0;
-        int y = Math.Abs(client.Y - r.Top) <= 7 && client.Y <= r.Top + r.Height / 2 ? -1 :
-            Math.Abs(client.Y - r.Bottom) <= 7 ? 1 : 0;
+        int reach = Px(7);
+        if (!RectangleF.Inflate(r, reach, reach).Contains(client)) return Point.Empty;
+        int x = Math.Abs(client.X - r.Left) <= reach && client.X <= r.Left + r.Width / 2 ? -1 :
+            Math.Abs(client.X - r.Right) <= reach ? 1 : 0;
+        int y = Math.Abs(client.Y - r.Top) <= reach && client.Y <= r.Top + r.Height / 2 ? -1 :
+            Math.Abs(client.Y - r.Bottom) <= reach ? 1 : 0;
         return new Point(x, y);
     }
 
@@ -14490,8 +15093,8 @@ internal sealed partial class CanvasView
         using (var shade = new SolidBrush(Color.FromArgb(155, Color.Black)))
             g.FillRectangle(shade, canvas);
         g.Restore(saved);
-        using (var outline = new Pen(Color.Black, 3))
-        using (var edge = new Pen(EditorTheme.Ink))
+        using (var outline = new Pen(Color.Black, 3 * UiScale))
+        using (var edge = new Pen(EditorTheme.Ink, UiScale))
         using (var grid = new Pen(Color.FromArgb(125, Color.White)))
         using (var fill = new SolidBrush(EditorTheme.Ink))
         {
@@ -14504,11 +15107,7 @@ internal sealed partial class CanvasView
             g.DrawRectangle(outline, r.X, r.Y, r.Width, r.Height);
             g.DrawRectangle(edge, r.X, r.Y, r.Width, r.Height);
             foreach (Point direction in SliceHandleDirections)
-            {
-                Point p = Point.Round(SliceHandlePosition(r, direction));
-                g.FillRectangle(fill, p.X - 4, p.Y - 4, 8, 8);
-                g.DrawRectangle(Pens.Black, p.X - 4, p.Y - 4, 8, 8);
-            }
+                DrawGrip(g, Point.Round(SliceHandlePosition(r, direction)), fill);
         }
     }
 
@@ -14571,22 +15170,22 @@ internal sealed partial class CanvasView
             if (resolvedSlices != null)
                 foreach (SliceLayout.Tile tile in resolvedSlices)
                     if (tile.Owner >= 0 && (tile.Owner == previousOwner || tile.Owner == movingIndex))
-                        InvalidateOverlayPixels(ProjectDamage(tile.Bounds, 42));
+                        InvalidateOverlayPixels(ProjectDamage(tile.Bounds, Px(42)));
         }
-        if (!sliceDraft.IsEmpty) InvalidateOverlayPixels(ProjectDamage(sliceDraft, 42));
+        if (!sliceDraft.IsEmpty) InvalidateOverlayPixels(ProjectDamage(sliceDraft, Px(42)));
         sliceDraft = bounds;
         movingSliceIndex = movingIndex;
         sliceMarquee = marquee;
         sliceGroupOffset = groupOffset;
-        if (!sliceDraft.IsEmpty) InvalidateOverlayPixels(ProjectDamage(sliceDraft, 42));
+        if (!sliceDraft.IsEmpty) InvalidateOverlayPixels(ProjectDamage(sliceDraft, Px(42)));
     }
 
     private void InvalidateSliceMove(Rectangle bounds, Point before, Point after)
     {
         bounds.Offset(before);
-        InvalidateOverlayPixels(ProjectDamage(bounds, 42));
+        InvalidateOverlayPixels(ProjectDamage(bounds, Px(42)));
         bounds.Offset(after.X - before.X, after.Y - before.Y);
-        InvalidateOverlayPixels(ProjectDamage(bounds, 42));
+        InvalidateOverlayPixels(ProjectDamage(bounds, Px(42)));
     }
 
     internal void SetSliceGuides(int[] columns, int[] rows)
@@ -14605,11 +15204,11 @@ internal sealed partial class CanvasView
     {
         if (guidePreviewVertical == vertical && guidePreviewPosition == position) return;
         if (image != null && guidePreviewPosition.HasValue)
-            InvalidateOverlayPixels(ProjectDamage(SliceGuideLine(), 4));
+            InvalidateOverlayPixels(ProjectDamage(SliceGuideLine(), Px(4)));
         guidePreviewVertical = vertical;
         guidePreviewPosition = position;
         if (image != null && position.HasValue)
-            InvalidateOverlayPixels(ProjectDamage(SliceGuideLine(), 4));
+            InvalidateOverlayPixels(ProjectDamage(SliceGuideLine(), Px(4)));
         UpdateCursor();
     }
 
@@ -14624,7 +15223,7 @@ internal sealed partial class CanvasView
     {
         if (image == null || !guidePreviewPosition.HasValue) return;
         RectangleF bounds = ProjectSlice(SliceGuideLine());
-        using (var line = new Pen(EditorTheme.Accent) { DashStyle = DashStyle.Dash })
+        using (var line = new Pen(EditorTheme.Accent, UiScale) { DashStyle = DashStyle.Dash })
             graphics.DrawLine(line, bounds.Left, bounds.Top,
                 guidePreviewVertical == true ? bounds.Left : bounds.Right,
                 guidePreviewVertical == true ? bounds.Bottom : bounds.Top);
@@ -14636,7 +15235,7 @@ internal sealed partial class CanvasView
         if (image != null && (sliceColumns.Length != 0 || sliceRows.Length != 0))
         {
             float left = (float)viewport.Left, top = (float)viewport.Top;
-            using (var guide = new Pen(EditorTheme.Ink) { DashStyle = DashStyle.Dot })
+            using (var guide = new Pen(EditorTheme.Ink, UiScale) { DashStyle = DashStyle.Dot })
             {
                 foreach (int column in sliceColumns)
                     if (column < image.Width)
@@ -14654,7 +15253,7 @@ internal sealed partial class CanvasView
         }
         Color selectable = Color.FromArgb(102, 194, 245);
         Color selected = Color.FromArgb(255, 202, 105);
-        using (var outline = new Pen(Color.FromArgb(25, 32, 42), 3))
+        using (var outline = new Pen(Color.FromArgb(25, 32, 42), 3 * UiScale))
         using (var edge = new Pen(selectable))
         using (var labelBackground = new SolidBrush(outline.Color))
         using (var tint = new SolidBrush(Color.Transparent))
@@ -14669,7 +15268,7 @@ internal sealed partial class CanvasView
                 bool isSelected = owner >= 0 && (owner == selectedSlice || additionalSelectedSlices.Contains(owner));
                 if (!draft && isSelected) region.Offset(sliceGroupOffset);
                 RectangleF bounds = ProjectSlice(region);
-                edge.Width = isSelected ? 2 : 1;
+                edge.Width = (isSelected ? 2 : 1) * UiScale;
                 edge.Color = draft && sliceMarquee ? selectable :
                     draft || isSelected ? selected : owner >= 0 ? selectable : EditorTheme.Muted;
                 edge.DashStyle = draft ? DashStyle.Dash : owner < 0 ? DashStyle.Dot : DashStyle.Solid;
@@ -14982,6 +15581,200 @@ internal sealed class CanvasSizeDialog : StoneDialog
     }
 }
 
+internal enum GradientShape { Linear, Radial, Angle, Reflected, Diamond }
+
+internal struct GradientStop
+{
+    internal readonly double Position;
+    internal readonly Color Color;
+
+    internal GradientStop(double position, Color color) { Position = Math.Min(1, Math.Max(0, position)); Color = color; }
+
+    // The stops are in order from first to last.
+    internal static int At(GradientStop[] stops, double position)
+    {
+        if (position < stops[0].Position) return stops[0].Color.ToArgb();
+        for (int i = 1; i < stops.Length; i++)
+            if (position < stops[i].Position)
+                return PickerColor.Interpolate(stops[i - 1].Color, stops[i].Color,
+                    (position - stops[i - 1].Position) / (stops[i].Position - stops[i - 1].Position));
+        return stops[stops.Length - 1].Color.ToArgb();
+    }
+
+    internal static GradientStop[] Even(params int[] colors)
+    {
+        var stops = new GradientStop[colors.Length];
+        for (int i = 0; i < stops.Length; i++) stops[i] = new GradientStop((double)i / (stops.Length - 1), Color.FromArgb(255, Color.FromArgb(colors[i])));
+        return stops;
+    }
+
+    internal static GradientStop[] Reverse(GradientStop[] stops)
+    {
+        var turned = new GradientStop[stops.Length];
+        for (int i = 0; i < stops.Length; i++) turned[i] = new GradientStop(1 - stops[stops.Length - 1 - i].Position, stops[stops.Length - 1 - i].Color);
+        return turned;
+    }
+}
+
+// Shows the gradient with a marker for each color. Click to add, drag to move, double-click to change, right-click to remove.
+internal sealed class GradientBar : Control
+{
+    internal const int MostStops = 16;
+    internal Func<GradientStop[]> Read;
+    internal Action<GradientStop[]> Changed;
+    internal Func<Color, Color?> PickColor;
+    private int selected, dragging = -1;
+
+    internal GradientBar()
+    {
+        TabStop = true;
+        AccessibleName = "Gradient colors";
+        AccessibleRole = AccessibleRole.Slider;
+        SetStyle(ControlStyles.Selectable | ControlStyles.StandardClick | ControlStyles.StandardDoubleClick | ControlStyles.ResizeRedraw |
+            ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.SupportsTransparentBackColor, true);
+    }
+
+    private int Grip { get { return Math.Max(4, Height / 7); } }
+    private Rectangle Track { get { return new Rectangle(Grip, 1, Math.Max(2, Width - 2 * Grip), Math.Max(2, Height - 2 * Grip - 4)); } }
+    private float MarkerX(GradientStop stop) { return Track.Left + (float)stop.Position * (Track.Width - 1); }
+    private double PositionAt(int x) { return Math.Min(1, Math.Max(0, (double)(x - Track.Left) / (Track.Width - 1))); }
+
+    private int MarkerAt(int x)
+    {
+        GradientStop[] stops = Read();
+        int best = -1;
+        float distance = Grip + 1;
+        for (int i = 0; i < stops.Length; i++)
+        {
+            float gap = Math.Abs(MarkerX(stops[i]) - x);
+            // At the same place, prefer the one that can still move.
+            if (gap < distance || gap == distance && best >= 0 && stops[i].Position < 1) { distance = gap; best = i; }
+        }
+        return best;
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        base.OnPaint(e);
+        GradientStop[] stops = Read();
+        Rectangle track = Track;
+        SwatchPaint.Draw(e.Graphics, track, Color.Transparent, 5);
+        for (int x = 1; x < track.Width - 1; x++)
+            using (var pen = new Pen(Color.FromArgb(GradientStop.At(stops, (double)x / (track.Width - 1)))))
+                e.Graphics.DrawLine(pen, track.Left + x, track.Top + 1, track.Left + x, track.Bottom - 2);
+        e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+        for (int i = 0; i < stops.Length; i++)
+        {
+            float x = MarkerX(stops[i]), top = track.Bottom + 1;
+            var marker = new[] { new PointF(x, top), new PointF(x + Grip, top + Grip), new PointF(x + Grip, Height - 2),
+                new PointF(x - Grip, Height - 2), new PointF(x - Grip, top + Grip) };
+            using (var fill = new SolidBrush(Color.FromArgb(255, stops[i].Color)))
+            using (var edge = new Pen(i == Math.Min(selected, stops.Length - 1) ? EditorTheme.Accent : EditorTheme.Ink,
+                (i == selected ? 2 : 1) * EditorUiLayout.ScaleOf(this)))
+            {
+                e.Graphics.FillPolygon(fill, marker);
+                e.Graphics.DrawPolygon(edge, marker);
+            }
+        }
+        if (Focused && ShowFocusCues) ControlPaint.DrawFocusRectangle(e.Graphics, ClientRectangle);
+    }
+
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        Focus();
+        base.OnMouseDown(e);
+        int hit = MarkerAt(e.X);
+        if (e.Button == MouseButtons.Right) { if (hit >= 0) Remove(hit); return; }
+        if (e.Button != MouseButtons.Left) return;
+        if (hit < 0)
+        {
+            var stops = new System.Collections.Generic.List<GradientStop>(Read());
+            if (stops.Count >= MostStops) return;
+            double position = PositionAt(e.X);
+            hit = stops.FindIndex(stop => stop.Position > position);
+            if (hit < 0) hit = stops.Count;
+            stops.Insert(hit, new GradientStop(position, Color.FromArgb(GradientStop.At(stops.ToArray(), position))));
+            Changed(stops.ToArray());
+        }
+        selected = dragging = hit;
+        Invalidate();
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        base.OnMouseMove(e);
+        if (dragging < 0) { Cursor = MarkerAt(e.X) >= 0 ? Cursors.SizeWE : Cursors.Hand; return; }
+        MoveSelected(PositionAt(e.X));
+    }
+
+    protected override void OnMouseUp(MouseEventArgs e) { base.OnMouseUp(e); dragging = -1; }
+    protected override void OnMouseCaptureChanged(EventArgs e) { base.OnMouseCaptureChanged(e); dragging = -1; }
+
+    protected override void OnMouseDoubleClick(MouseEventArgs e)
+    {
+        base.OnMouseDoubleClick(e);
+        dragging = -1;
+        if (e.Button == MouseButtons.Left && MarkerAt(e.X) >= 0) EditSelected();
+    }
+
+    // A marker stops at its neighbors, so the colors keep their order.
+    private void MoveSelected(double position)
+    {
+        GradientStop[] stops = (GradientStop[])Read().Clone();
+        if (selected >= stops.Length) return;
+        if (selected > 0) position = Math.Max(position, stops[selected - 1].Position);
+        if (selected < stops.Length - 1) position = Math.Min(position, stops[selected + 1].Position);
+        if (Math.Min(1, Math.Max(0, position)) == stops[selected].Position) return;
+        stops[selected] = new GradientStop(position, stops[selected].Color);
+        Changed(stops);
+        Invalidate();
+    }
+
+    private void EditSelected()
+    {
+        GradientStop[] stops = (GradientStop[])Read().Clone();
+        selected = Math.Min(selected, stops.Length - 1);
+        Color? color = PickColor(stops[selected].Color);
+        if (!color.HasValue) return;
+        stops[selected] = new GradientStop(stops[selected].Position, color.Value);
+        Changed(stops);
+        Invalidate();
+    }
+
+    private void Remove(int index)
+    {
+        var stops = new System.Collections.Generic.List<GradientStop>(Read());
+        if (stops.Count <= 2 || index >= stops.Count) return;
+        stops.RemoveAt(index);
+        selected = Math.Min(index, stops.Count - 1);
+        Changed(stops.ToArray());
+        Invalidate();
+    }
+
+    protected override bool IsInputKey(Keys keyData)
+    {
+        Keys key = keyData & Keys.KeyCode;
+        return key == Keys.Left || key == Keys.Right || key == Keys.Up || key == Keys.Down || key == Keys.Enter || base.IsInputKey(keyData);
+    }
+
+    protected override void OnKeyDown(KeyEventArgs e)
+    {
+        base.OnKeyDown(e);
+        int count = Read().Length;
+        selected = Math.Min(selected, count - 1);
+        if (e.KeyCode == Keys.Up || e.KeyCode == Keys.Down) selected = (selected + (e.KeyCode == Keys.Up ? count - 1 : 1)) % count;
+        else if (e.KeyCode == Keys.Left || e.KeyCode == Keys.Right) MoveSelected(Read()[selected].Position + (e.KeyCode == Keys.Left ? -.01 : .01));
+        else if (e.KeyCode == Keys.Delete) Remove(selected);
+        else if (e.KeyCode == Keys.Enter || e.KeyCode == Keys.Space) EditSelected();
+        else return;
+        e.Handled = e.SuppressKeyPress = true;
+        Invalidate();
+    }
+
+    protected override void OnGotFocus(EventArgs e) { base.OnGotFocus(e); Invalidate(); }
+    protected override void OnLostFocus(EventArgs e) { base.OnLostFocus(e); Invalidate(); }
+}
+
 // Chooses the 255 colors that suit one picture best. Pictures with fewer colors keep them exactly.
 internal sealed class GifColors
 {
@@ -15281,7 +16074,7 @@ internal static class ImageFiles
         "PNG image|*.png", "JPEG image|*.jpg;*.jpeg", "WebP image|*.webp",
         "Bitmap image|*.bmp", "GIF image|*.gif", "TIFF image|*.tif;*.tiff"
     };
-    internal const string OpenFilter = "Images and Sindri projects|*.sindri;*.psd;*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif;*.tif;*.tiff;*.ico|All files|*.*";
+    internal const string OpenFilter = "Images and Sindri projects|*.sindri;*.psd;*.psb;*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif;*.tif;*.tiff;*.ico|All files|*.*";
     internal static string SaveFilter { get { return string.Join("|", filters); } }
     internal static string SingleFilter(int format) { return filters[format - 1]; }
     internal static bool CanWrite(string path) { return Format(path) != 0; }
@@ -15308,7 +16101,7 @@ internal static class ImageFiles
 
     internal static Bitmap Open(string path)
     {
-        if (PsdFile.IsPsd(path)) return PsdFile.OpenFlat(path);
+        if (PsdFile.Opens(path)) return PsdFile.OpenFlat(path);
         if (Format(path) != 3)
         {
             using (var stream = File.OpenRead(path)) return Decode(stream);
@@ -15678,6 +16471,7 @@ internal sealed partial class SindriWindow
             tool => StrokeToolSelected && !IsPaintTool || IsShapeTool(tool));
         AddNumberOption("Hardness (%)", 0, 100, () => brushHardness, value => brushHardness = value,
             tool => tool == CanvasTool.Eraser && eraserMode == EraserMode.Brush || RetouchStrokeSelected);
+        AddGradientOptions();
         AddNumberOption("Opacity (%)", 1, 100, () => drawingOpacity, value => drawingOpacity = value,
             tool => tool == CanvasTool.Eraser || IsShapeTool(tool) || tool == CanvasTool.Gradient || tool == CanvasTool.Bucket);
         AddNumberOption("Strength (%)", 0, 100, () => retouchStrength, value => retouchStrength = value,
@@ -15698,6 +16492,14 @@ internal sealed partial class SindriWindow
             tool => IsShapeTool(tool) && tool != CanvasTool.Line);
 
 
+        AddToolChoice("Ratio", CropRatioNames, null, () => cropRatio,
+            value => ChangeCropRatio(() => cropRatio = value), tool => tool == CanvasTool.Crop);
+        AddNumberOption("Ratio width", 1, 9999, () => customCropRatio.Width, value => ChangeCropRatio(() => customCropRatio.Width = value),
+            tool => tool == CanvasTool.Crop && cropRatio == CropRatios.Length - 1);
+        AddNumberOption("Ratio height", 1, 9999, () => customCropRatio.Height, value => ChangeCropRatio(() => customCropRatio.Height = value),
+            tool => tool == CanvasTool.Crop && cropRatio == CropRatios.Length - 1);
+        AddToolAction("Swap width and height", () => ChangeCropRatio(() => cropTurned = !cropTurned),
+            tool => tool == CanvasTool.Crop && cropRatio != 0);
         AddToolAction("Apply crop", ApplyCrop, tool => tool == CanvasTool.Crop);
         AddToolAction("Reset", ResetCrop, tool => tool == CanvasTool.Crop);
         AddToolAction("Finish polygon", FinishPolygon, tool => tool == CanvasTool.PolygonLasso);
@@ -15993,8 +16795,9 @@ internal sealed partial class SindriWindow
     {
         var row = new TableLayoutPanel { ColumnCount = 2, RowCount = 1, AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink, Margin = new Padding(0, 0, 0, 8) };
-        row.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, ToolSettingRowWidth - ToolSettingNumberWidth));
-        row.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, ToolSettingNumberWidth));
+        int fieldWidth = field is StoneNumericUpDown ? field.Width : ToolSettingNumberWidth;
+        row.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, ToolSettingRowWidth - fieldWidth));
+        row.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, fieldWidth));
         row.Controls.Add(new Label { Text = caption, AutoSize = true, Anchor = AnchorStyles.Left,
             Margin = new Padding(0, 0, 4, 0) }, 0, 0);
         field.Anchor = AnchorStyles.Right;
@@ -16125,9 +16928,17 @@ internal sealed partial class SindriWindow
         });
     }
 
+    // Windows Forms moves a row to the end when it is shown for the first time, so the intended order is kept here.
+    private Control[] toolOptionOrder;
+
     private void RefreshToolOptions(bool loaded)
     {
         var tool = ActiveTool;
+        if (toolOptionOrder == null)
+        {
+            toolOptionOrder = new Control[toolOptionList.Controls.Count];
+            toolOptionList.Controls.CopyTo(toolOptionOrder, 0);
+        }
         if (loaded && tool == CanvasTool.Crop)
         {
             if (cropDocument != currentDocument || cropCanvas != canvasSize || !preview.CropBounds.HasValue)
@@ -16150,6 +16961,8 @@ internal sealed partial class SindriWindow
         {
             toolOptionTitle.Text = (string)selectionTools.SelectedItem;
             foreach (var refresh in refreshToolOptions) refresh(tool);
+            for (int i = 0; i < toolOptionOrder.Length; i++)
+                if (toolOptionList.Controls[i] != toolOptionOrder[i]) toolOptionList.Controls.SetChildIndex(toolOptionOrder[i], i);
             string hint = "";
             switch (tool)
             {
@@ -16167,6 +16980,7 @@ internal sealed partial class SindriWindow
                 case CanvasTool.CloneStamp:
                 case CanvasTool.HealingBrush: hint = "Click to sample, then paint. Alt-click to sample again."; break;
                 case CanvasTool.SpotHealingBrush: hint = "Click a blemish or brush over a mark to heal it from surrounding pixels."; break;
+                case CanvasTool.Gradient: hint = "Click the color bar to add a color. Drag a marker to move it, double-click to change it, right-click to remove it."; break;
                 case CanvasTool.Eyedropper: hint = "Click or drag to preview a color. Release to pick it."; break;
             }
             toolOptionHint.Text = hint;
@@ -16416,7 +17230,7 @@ internal sealed partial class SindriWindow
                 paletteHints.SetToolTip(previous, null);
                 previous.Dispose();
             }
-            row.Controls.Add(new Label { Text = label, Width = 60, Height = 22, TextAlign = ContentAlignment.MiddleLeft,
+            row.Controls.Add(new Label { Text = label, Width = EditorUiLayout.Pixels(row, 60), Height = EditorUiLayout.Pixels(row, 22), TextAlign = ContentAlignment.MiddleLeft,
                 ForeColor = EditorTheme.Muted, Margin = Padding.Empty });
             for (int i = 0; i < Math.Min(8, colors.Length); i++) AddDockSwatch(row, colors[i]);
         }
@@ -16428,6 +17242,11 @@ internal sealed partial class SindriWindow
         if (foregroundPatch == null) return;
         RefreshColorTargets();
         paletteWheel.SetColor(paletteTargetsForeground ? foreground : background);
+        FillDockSwatches();
+    }
+
+    private void FillDockSwatches()
+    {
         FillDockSwatches(paletteSaved, "Saved", palette.Swatches);
         FillDockSwatches(paletteRecent, "Recent", palette.Recent);
     }
@@ -16436,6 +17255,7 @@ internal sealed partial class SindriWindow
     {
         foregroundPatch.Value = foreground;
         backgroundPatch.Value = background;
+        if (gradientBar != null) gradientBar.Invalidate();
         paletteTarget.Text = paletteTargetsForeground ? "Foreground" : "Background";
         paletteHints.SetToolTip(foregroundPatch, "Foreground " + PickerColor.Hex(foreground, true));
         paletteHints.SetToolTip(backgroundPatch, "Background " + PickerColor.Hex(background, true));
@@ -16533,7 +17353,7 @@ internal static class DisplayScalePreference
 internal sealed class CenteredUpdateMenuStrip : MenuStrip
 {
     private ToolStripItem update, previous;
-    private readonly ToolStripLabel counter = new ToolStripLabel("#8") {
+    private readonly ToolStripLabel counter = new ToolStripLabel("#9") {
         Name = "UpdateNumber", ToolTipText = "Installed update", AccessibleName = "Installed update number"
     };
 
@@ -16899,7 +17719,8 @@ internal sealed class EditorUiLayout
                 {
                     if (!(Control.Parent is FlowLayoutPanel) && !(Control.Parent is TableLayoutPanel))
                         Control.Location = new Point(Scale(bounds.X, factor), Scale(bounds.Y, factor));
-                    if (!Control.AutoSize) Control.Size = size;
+                    // A button only grows by itself, so it needs its own size back when the scale goes down.
+                    if (!Control.AutoSize || Control is Button) Control.Size = size;
                 }
             }
 
@@ -18469,7 +19290,9 @@ internal sealed class StoneCheckBox : CheckBox
     public override Size GetPreferredSize(Size proposedSize)
     {
         Size size = base.GetPreferredSize(proposedSize);
-        size.Width = Math.Max(size.Width + Math.Max(0, GlyphSize - 14), GlyphSize);
+        // The painted mark grows with the interface, unlike the one that Windows measures.
+        size.Width = Math.Max(size.Width + Math.Max(0, GlyphSize - 14), GlyphSize + EditorUiLayout.Pixels(this, 9) +
+            (Text.Length == 0 ? 0 : TextRenderer.MeasureText(Text, Font).Width));
         size.Height = Math.Max(size.Height, GlyphSize + EditorUiLayout.Pixels(this, 2));
         return size;
     }
@@ -18507,7 +19330,8 @@ internal sealed class StoneTreeView : TreeView
     private const int PaintMessage = 0x000F, EraseBackground = 0x0014, Print = 0x0317, PrintClient = 0x0318;
     private const int PrintClientArea = 0x0004;
     private const int ReflectedNotify = 0x204E, CustomDraw = -12;
-    private ImageList checkmarks;
+    private const int SetImageList = 0x1109, StateImages = 2;
+    private ImageList checkmarks, scaledCheckmarks;
     private InterfaceTheme checkmarkTheme;
     private TreeNode layerDropNode;
     private bool layerDropAbove;
@@ -18528,22 +19352,42 @@ internal sealed class StoneTreeView : TreeView
         UpdateCheckmarkSize();
     }
 
+    [DllImport("user32.dll")]
+    private static extern IntPtr SendMessage(IntPtr window, int message, IntPtr kind, IntPtr list);
+
+    // .NET shrinks state images to 16 pixels, so Windows gets the ones for this scale directly.
+    private void ShowScaledCheckmarks()
+    {
+        SendMessage(Handle, SetImageList, new IntPtr(StateImages), scaledCheckmarks.Handle);
+    }
+
     internal void UpdateCheckmarkSize()
     {
         if (!CheckBoxes || !IsHandleCreated) return;
         int size = EditorUiLayout.Pixels(this, SlateCheckmark.Size);
-        if (checkmarks != null && checkmarks.ImageSize.Width == size && checkmarkTheme == EditorTheme.Current) return;
+        if (checkmarks != null && checkmarks.ImageSize.Width == size && checkmarkTheme == EditorTheme.Current)
+        {
+            ShowScaledCheckmarks();
+            return;
+        }
         checkmarkTheme = EditorTheme.Current;
-        var previous = checkmarks;
+        ImageList previous = checkmarks, previousScaled = scaledCheckmarks;
         checkmarks = new ImageList { ImageSize = new Size(size, size), ColorDepth = ColorDepth.Depth32Bit };
         using (Bitmap uncheckedIcon = SlateCheckmark.Create(this, CheckState.Unchecked, size))
         using (Bitmap checkedIcon = SlateCheckmark.Create(this, CheckState.Checked, size))
         {
             checkmarks.Images.Add(uncheckedIcon);
             checkmarks.Images.Add(checkedIcon);
+            // Windows never shows the first state image.
+            scaledCheckmarks = new ImageList { ImageSize = new Size(size, size), ColorDepth = ColorDepth.Depth32Bit };
+            scaledCheckmarks.Images.Add(uncheckedIcon);
+            scaledCheckmarks.Images.Add(uncheckedIcon);
+            scaledCheckmarks.Images.Add(checkedIcon);
             StateImageList = checkmarks;
+            ShowScaledCheckmarks();
         }
         if (previous != null) previous.Dispose();
+        if (previousScaled != null) previousScaled.Dispose();
     }
 
     protected override void Dispose(bool disposing)
@@ -18554,11 +19398,21 @@ internal sealed class StoneTreeView : TreeView
             checkmarks.Dispose();
             checkmarks = null;
         }
+        if (disposing && scaledCheckmarks != null)
+        {
+            scaledCheckmarks.Dispose();
+            scaledCheckmarks = null;
+        }
         base.Dispose(disposing);
     }
 
     protected override void WndProc(ref Message message)
     {
+        if (message.Msg == SetImageList && message.WParam.ToInt64() == StateImages && message.LParam != IntPtr.Zero && scaledCheckmarks != null)
+            message.LParam = scaledCheckmarks.Handle;
+        // A list with checkboxes destroys its images along with itself, so take them back first.
+        const int destroy = 0x0002;
+        if (message.Msg == destroy) SendMessage(Handle, SetImageList, new IntPtr(StateImages), IntPtr.Zero);
         if (message.Msg == EraseBackground)
         {
             // The complete client background is presented with the rows in the next paint.
@@ -19374,6 +20228,12 @@ internal sealed class PsdFile : IDisposable
         return string.Equals(Path.GetExtension(path), ".psd", StringComparison.OrdinalIgnoreCase);
     }
 
+    // The large format can be opened, but not written.
+    internal static bool Opens(string path)
+    {
+        return IsPsd(path) || string.Equals(Path.GetExtension(path), ".psb", StringComparison.OrdinalIgnoreCase);
+    }
+
     public void Dispose() { foreach (EditorLayer layer in Layers) layer.Dispose(); Layers.Clear(); }
 
     // ---- Saving ----
@@ -19389,6 +20249,8 @@ internal sealed class PsdFile : IDisposable
         internal readonly List<int> Lengths = new List<int>();
         internal readonly HashSet<string> Blocks = new HashSet<string>();
         internal Color? Solid;
+        internal Dictionary<string, object> Gradient;
+        internal int VectorAt, VectorLength;
     }
 
     private sealed class Output : IDisposable
@@ -19623,33 +20485,36 @@ internal sealed class PsdFile : IDisposable
     private static byte[] PackRows(byte[] plane, int width, int height, out byte[] counts)
     {
         counts = new byte[2 * height];
-        using (var packed = new MemoryStream())
+        // Literal bytes need at most one count for every 128.
+        var row = new byte[width + width / 128 + 2];
+        using (var packed = new MemoryStream(plane.Length / 2 + 256))
         {
             for (int y = 0; y < height; y++)
             {
-                long start = packed.Length;
-                int at = y * width, end = at + width;
+                int at = y * width, end = at + width, used = 0;
                 while (at < end)
                 {
                     int run = 1;
-                    while (run < 128 && at + run < end && plane[at + run] == plane[at]) run++;
+                    byte value = plane[at];
+                    while (run < 128 && at + run < end && plane[at + run] == value) run++;
                     if (run > 1)
                     {
-                        packed.WriteByte((byte)(257 - run));
-                        packed.WriteByte(plane[at]);
+                        row[used++] = (byte)(257 - run);
+                        row[used++] = value;
                         at += run;
                         continue;
                     }
                     int stop = at + 1;
                     while (stop < end && stop - at < 128 &&
                         (stop + 2 >= end || plane[stop] != plane[stop + 1] || plane[stop] != plane[stop + 2])) stop++;
-                    packed.WriteByte((byte)(stop - at - 1));
-                    packed.Write(plane, at, stop - at);
+                    row[used++] = (byte)(stop - at - 1);
+                    Buffer.BlockCopy(plane, at, row, used, stop - at);
+                    used += stop - at;
                     at = stop;
                 }
-                long count = packed.Length - start;
-                counts[2 * y] = (byte)(count >> 8);
-                counts[2 * y + 1] = (byte)count;
+                packed.Write(row, 0, used);
+                counts[2 * y] = (byte)(used >> 8);
+                counts[2 * y + 1] = (byte)used;
             }
             return packed.ToArray();
         }
@@ -19661,7 +20526,14 @@ internal sealed class PsdFile : IDisposable
     {
         internal readonly byte[] Data;
         internal int Position;
+        // Large documents (PSB) store some lengths in eight bytes instead of four.
+        internal bool Large;
         internal Input(byte[] data) { Data = data; }
+        internal int Length()
+        {
+            if (Large && Int() != 0) throw Damaged();
+            return Int();
+        }
 
         // Every length in the file passes through here before it is used.
         internal int Take(int count)
@@ -19689,6 +20561,13 @@ internal sealed class PsdFile : IDisposable
             for (int i = 0; i < count; i++) text[i] = (char)Short();
             return new string(text).TrimEnd('\0');
         }
+        internal double Double()
+        {
+            int at = Take(8);
+            var number = new byte[8];
+            for (int i = 0; i < 8; i++) number[7 - i] = Data[at + i];
+            return BitConverter.ToDouble(number, 0);
+        }
         internal int End(int length) { Take(length); int end = Position; Position -= length; return end; }
         internal Rectangle Area()
         {
@@ -19705,6 +20584,7 @@ internal sealed class PsdFile : IDisposable
     }
 
     private int depth, mode;
+    private Input document;
     private byte[] palette;
 
     internal static PsdFile Open(string path)
@@ -19741,16 +20621,21 @@ internal sealed class PsdFile : IDisposable
     private void Read(Input input, bool flat)
     {
         if (input.Tag() != "8BPS") throw new InvalidDataException("This is not a Photoshop document.");
-        if (input.Short() != 1) throw new InvalidDataException("Photoshop's large document format (PSB) is not supported. Save it as PSD in Photoshop first.");
+        document = input;
+        int version = input.Short();
+        if (version != 1 && version != 2) throw Damaged();
+        input.Large = version == 2;
+        if (input.Large) Note("the large document format (PSB), which can only be saved as PSD or a Sindri project");
         input.Take(6);
         int channels = input.Short(), height = input.Int(), width = input.Int();
         depth = input.Short(); mode = input.Short();
         Size = new Size(width, height);
         RasterTransform.Validate(Size);
         if (channels < 1 || channels > 56) throw Damaged();
-        if (depth != 8 && depth != 16 || mode != 1 && mode != 2 && mode != 3 && mode != 4 && mode != 8)
+        if (depth != 8 && depth != 16 && depth != 32 || mode != 1 && mode != 2 && mode != 3 && mode != 4 && mode != 8 && mode != 9)
             throw new InvalidDataException("This Photoshop document uses a color format that Sindri cannot open. Convert it to 8-bit RGB in Photoshop first.");
-        if (depth == 16) Note("16-bit color");
+        if (depth != 8) Note(depth + "-bit color");
+        if (mode == 9) Note("Lab colors");
         if (mode == 4) Note("CMYK colors");
         int length = input.Int(), at = input.Take(length);
         if (mode == 2)
@@ -19761,12 +20646,12 @@ internal sealed class PsdFile : IDisposable
         }
 
         bool realMerged = ReadResources(input);
-        int end = input.End(input.Int());
+        int end = input.End(input.Length());
         bool transparency = false;
         List<Record> records = null;
         if (end > input.Position)
         {
-            length = input.Int();
+            length = input.Length();
             int infoEnd = input.End(length);
             if (length > 0) records = ReadRecords(input, infoEnd, out transparency);
             input.Position = infoEnd;
@@ -19776,9 +20661,9 @@ internal sealed class PsdFile : IDisposable
             {
                 input.Tag();
                 string key = input.Tag();
-                length = input.Int();
+                length = LongBlocks.Contains(key) ? input.Length() : input.Int();
                 int blockEnd = input.End(length);
-                if (key == "Lr16" || key == "Layr") records = ReadRecords(input, blockEnd, out transparency);
+                if (key == "Lr16" || key == "Lr32" || key == "Layr") records = ReadRecords(input, blockEnd, out transparency);
                 input.Position = blockEnd + Math.Min(end - blockEnd, (4 - length % 4) % 4);
             }
         }
@@ -19829,7 +20714,7 @@ internal sealed class PsdFile : IDisposable
         var record = new Record { Area = input.Area() };
         int channels = input.Short();
         if (channels < 0 || channels > 60) throw Damaged();
-        for (int i = 0; i < channels; i++) { record.Ids.Add((short)input.Short()); record.Lengths.Add(input.Int()); }
+        for (int i = 0; i < channels; i++) { record.Ids.Add((short)input.Short()); record.Lengths.Add(input.Length()); }
         input.Tag();
         record.Blend = input.Tag();
         record.Opacity = input.Byte();
@@ -19866,7 +20751,7 @@ internal sealed class PsdFile : IDisposable
             for (int i = 0; i < 3 && signature != "8BIM" && signature != "8B64"; i++) { input.Position -= 3; signature = input.Tag(); }
             if (signature != "8BIM" && signature != "8B64") break;
             string key = input.Tag();
-            int length = input.Int(), blockEnd = input.End(length);
+            int length = LongBlocks.Contains(key) ? input.Length() : input.Int(), blockEnd = input.End(length);
             record.Blocks.Add(key);
             if (key == "luni") record.Name = input.Text();
             else if ((key == "lsct" || key == "lsdk") && length >= 4)
@@ -19876,29 +20761,203 @@ internal sealed class PsdFile : IDisposable
             }
             else if (key == "lspf" && length >= 4) { int locks = input.Int(); record.Locked = locks < 0 || (locks & 7) == 7; }
             else if (key == "iOpa" && length >= 1) record.Fill = input.Byte();
-            else if (key == "SoCo") record.Solid = SolidColor(input, length);
+            else if (key == "SoCo") record.Solid = SolidColor(ReadFill(input));
+            else if (key == "GdFl") record.Gradient = ReadFill(input);
+            else if (key == "vmsk" || key == "vsms") { record.VectorAt = input.Position; record.VectorLength = length; }
             input.Position = blockEnd;
         }
         input.Position = end;
         return record;
     }
 
-    private static Color? SolidColor(Input input, int length)
+    private static readonly HashSet<string> LongBlocks = new HashSet<string> { "LMsk", "Lr16", "Lr32", "Layr", "Mt16", "Mt32", "Mtrn",
+        "Alph", "FMsk", "lnk2", "FEid", "FXid", "PxSD" };
+
+    // Fill layers describe themselves with named values.
+    private static Dictionary<string, object> ReadFill(Input input)
     {
-        string text = input.Latin(input.Position, length);
-        var parts = new int[3];
-        string[] names = { "Rd  doub", "Grn doub", "Bl  doub" };
-        for (int i = 0; i < 3; i++)
+        try { input.Int(); return Values(input, 0); }
+        catch (InvalidDataException) { return null; }
+    }
+
+    private static string Name(Input input)
+    {
+        int length = input.Int();
+        if (length == 0) length = 4;
+        return input.Latin(input.Take(length), length);
+    }
+
+    private static Dictionary<string, object> Values(Input input, int level)
+    {
+        if (level > 20) throw Damaged();
+        var values = new Dictionary<string, object>();
+        input.Text();
+        Name(input);
+        for (int count = input.Int(); count > 0; count--)
         {
-            int at = text.IndexOf(names[i], StringComparison.Ordinal) + 8;
-            if (at < 8 || at + 8 > length) return null;
-            var number = new byte[8];
-            for (int j = 0; j < 8; j++) number[7 - j] = (byte)text[at + j];
-            double value = BitConverter.ToDouble(number, 0);
-            if (!(value >= 0 && value <= 255)) return null;
-            parts[i] = (int)Math.Round(value);
+            string key = Name(input);
+            values[key] = Value(input, level);
         }
-        return Color.FromArgb(parts[0], parts[1], parts[2]);
+        return values;
+    }
+
+    private static object Value(Input input, int level)
+    {
+        switch (input.Tag())
+        {
+            case "Objc": case "GlbO": return Values(input, level + 1);
+            case "VlLs":
+                var list = new List<object>();
+                for (int count = input.Int(); count > 0; count--) list.Add(Value(input, level + 1));
+                return list;
+            case "doub": return input.Double();
+            case "UntF": input.Tag(); return input.Double();
+            case "long": return (double)input.Int();
+            case "bool": return input.Byte() != 0;
+            case "TEXT": return input.Text();
+            case "enum": Name(input); return Name(input);
+            case "comp": input.Take(8); return null;
+            case "type": case "GlbC": input.Text(); return Name(input);
+            case "tdta": case "alis": input.Take(input.Int()); return null;
+            default: throw Damaged();
+        }
+    }
+
+    private static T Get<T>(Dictionary<string, object> values, string key, T missing)
+    {
+        object value;
+        return values != null && values.TryGetValue(key, out value) && value is T ? (T)value : missing;
+    }
+
+    private static Color? SolidColor(Dictionary<string, object> fill)
+    {
+        var color = Get<Dictionary<string, object>>(fill, "Clr ", null);
+        double red = Get(color, "Rd  ", -1.0), green = Get(color, "Grn ", -1.0), blue = Get(color, "Bl  ", -1.0);
+        if (!(red >= 0 && red <= 255 && green >= 0 && green <= 255 && blue >= 0 && blue <= 255)) return null;
+        return Color.FromArgb((int)Math.Round(red), (int)Math.Round(green), (int)Math.Round(blue));
+    }
+
+    private bool PaintGradient(Bitmap target, Record record, RectangleF area)
+    {
+        Dictionary<string, object> fill = record.Gradient, gradient = Get<Dictionary<string, object>>(fill, "Grad", null);
+        var colors = new List<GradientStop>();
+        foreach (object item in Get(gradient, "Clrs", new List<object>()))
+        {
+            Color? color = SolidColor(item as Dictionary<string, object>);
+            if (!color.HasValue) return false;
+            colors.Add(new GradientStop(Get(item as Dictionary<string, object>, "Lctn", 0.0) / 4096, color.Value));
+        }
+        if (colors.Count == 0) return false;
+        var opacities = new List<GradientStop>();
+        foreach (object item in Get(gradient, "Trns", new List<object>()))
+        {
+            double opacity = Get(item as Dictionary<string, object>, "Opct", 100.0);
+            opacities.Add(new GradientStop(Get(item as Dictionary<string, object>, "Lctn", 0.0) / 4096,
+                Color.FromArgb(PickerColor.Byte(opacity * 2.55), Color.Black)));
+        }
+        if (opacities.Count == 0) opacities.Add(new GradientStop(0, Color.Black));
+        colors.Sort((x, y) => x.Position.CompareTo(y.Position));
+        opacities.Sort((x, y) => x.Position.CompareTo(y.Position));
+        // Colors and opacities have their own places. One list needs both at every place.
+        var places = new SortedSet<double> { 0, 1 };
+        foreach (GradientStop stop in colors) places.Add(stop.Position);
+        foreach (GradientStop stop in opacities) places.Add(stop.Position);
+        var stops = new List<GradientStop>();
+        foreach (double place in places)
+            stops.Add(new GradientStop(place, Color.FromArgb(Color.FromArgb(GradientStop.At(opacities.ToArray(), place)).A,
+                Color.FromArgb(GradientStop.At(colors.ToArray(), place)))));
+        GradientStop[] result = Get(fill, "Rvrs", false) ? GradientStop.Reverse(stops.ToArray()) : stops.ToArray();
+
+        int kind = Array.IndexOf(new[] { "Lnr ", "Rdl ", "Angl", "Rflc", "Dmnd" }, Get(fill, "Type", "Lnr "));
+        double angle = Get(fill, "Angl", 90.0) * Math.PI / 180, x0 = Math.Cos(angle), y0 = -Math.Sin(angle);
+        double half = (Math.Abs(area.Width * x0) + Math.Abs(area.Height * y0)) / 2 * Get(fill, "Scl ", 100.0) / 100;
+        var center = new PointF(area.X + area.Width / 2, area.Y + area.Height / 2);
+        var offset = new SizeF((float)(half * x0), (float)(half * y0));
+        return DrawingPixels.Gradient(target, null, kind == 0 ? PointF.Subtract(center, offset) : center, PointF.Add(center, offset),
+            result, (GradientShape)Math.Max(0, kind), 100);
+    }
+
+    // Draws the curves of a shape or vector mask. The result says how visible each pixel is.
+    private byte[] VectorCoverage(Record record, out RectangleF bounds)
+    {
+        bounds = new RectangleF(PointF.Empty, Size);
+        if (record.VectorLength < 8 + 26) return null;
+        var input = new Input(document.Data) { Position = record.VectorAt };
+        input.Int();
+        int flags = input.Int();
+        if ((flags & 4) != 0) return null;
+        var parts = new List<KeyValuePair<int, GraphicsPath>>();
+        bool filled = false;
+        try
+        {
+            var knots = new List<PointF[]>();
+            int waiting = 0;
+            bool closed = true;
+            for (int count = (record.VectorLength - 8) / 26; count > 0; count--)
+            {
+                int next = input.Position + 26, kind = input.Short();
+                if (kind == 0 || kind == 3)
+                {
+                    knots.Clear();
+                    closed = kind == 0;
+                    waiting = input.Short();
+                    int operation = input.Short();
+                    // Subpaths marked -1 belong to the shape before them, like the hole in a ring.
+                    if (operation >= 0 || parts.Count == 0)
+                        parts.Add(new KeyValuePair<int, GraphicsPath>(operation < 0 ? 1 : operation, new GraphicsPath(FillMode.Alternate)));
+                }
+                else if (kind == 8) filled = input.Short() == 1;
+                else if ((kind == 1 || kind == 2 || kind == 4 || kind == 5) && waiting > 0)
+                {
+                    var knot = new PointF[3];
+                    for (int i = 0; i < 3; i++)
+                    {
+                        double y = input.Int() / 16777216.0, x = input.Int() / 16777216.0;
+                        knot[i] = new PointF((float)(x * Size.Width), (float)(y * Size.Height));
+                    }
+                    knots.Add(knot);
+                    if (--waiting == 0 && knots.Count > 1) AddCurve(parts[parts.Count - 1].Value, knots, closed);
+                }
+                input.Position = next;
+            }
+            if (parts.Count == 0) return null;
+            var coverage = new byte[Size.Width * Size.Height];
+            // A shape that starts by cutting something away starts from a full canvas.
+            if (filled || parts[0].Key > 1) for (int i = 0; i < coverage.Length; i++) coverage[i] = 255;
+            var canvas = new Rectangle(Point.Empty, Size);
+            using (var all = new GraphicsPath())
+            using (var drawing = new Bitmap(Size.Width, Size.Height, PixelFormat.Format32bppArgb))
+            using (Graphics graphics = Graphics.FromImage(drawing))
+            {
+                graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                graphics.PixelOffsetMode = PixelOffsetMode.Half;
+                foreach (var part in parts)
+                {
+                    if (part.Value.PointCount == 0) continue;
+                    all.AddPath(part.Value, false);
+                    graphics.Clear(Color.Transparent);
+                    graphics.FillPath(Brushes.Black, part.Value);
+                    int[] pixels = SelectionPixels.Read(drawing, canvas);
+                    for (int i = 0; i < coverage.Length; i++)
+                    {
+                        int old = coverage[i], add = (int)((uint)pixels[i] >> 24), both = (old * add + 127) / 255;
+                        coverage[i] = (byte)(part.Key == 0 ? old + add - 2 * both : part.Key == 2 ? old - both : part.Key == 3 ? both : old + add - both);
+                    }
+                }
+                if (all.PointCount != 0 && !filled && parts[0].Key < 2) bounds = all.GetBounds();
+            }
+            if ((flags & 1) != 0) for (int i = 0; i < coverage.Length; i++) coverage[i] = (byte)(255 - coverage[i]);
+            return coverage;
+        }
+        finally { foreach (var part in parts) part.Value.Dispose(); }
+    }
+
+    private static void AddCurve(GraphicsPath path, List<PointF[]> knots, bool closed)
+    {
+        path.StartFigure();
+        for (int i = 1; i < knots.Count; i++) path.AddBezier(knots[i - 1][1], knots[i - 1][2], knots[i][0], knots[i][1]);
+        if (closed) path.AddBezier(knots[knots.Count - 1][1], knots[knots.Count - 1][2], knots[0][0], knots[0][1]);
+        path.CloseFigure();
     }
 
     private sealed class Level
@@ -19951,6 +21010,14 @@ internal sealed class PsdFile : IDisposable
                     if (blend >= 0) layer.Blend = (LayerBlend)blend;
                     else if (record.Blend != "pass") Note("blend modes that Sindri does not have");
                     if (record.HasMask) ReadMask(layer, record);
+                    // The stored pixels of a shape already have its outline. A mask marked with 8 already includes the curves.
+                    bool drawn = !record.Area.IsEmpty && (record.Solid.HasValue || record.Gradient != null);
+                    if (record.VectorLength != 0 && !drawn && (!record.HasMask || (record.MaskFlags & 10) != 8))
+                    {
+                        RectangleF bounds;
+                        byte[] shape = VectorCoverage(record, out bounds);
+                        if (shape != null) Restrict(layer, shape);
+                    }
                     NoteFeatures(record);
                     Level level = levels.Peek();
                     if (!record.Clipped) level.Base = layer;
@@ -19976,20 +21043,35 @@ internal sealed class PsdFile : IDisposable
         if (record.Blocks.Contains("TySh") || record.Blocks.Contains("tySh")) Note("text, which became a picture");
         if (record.Blocks.Contains("lfx2") || record.Blocks.Contains("lmfx") || record.Blocks.Contains("lrFX")) Note("layer effects, such as shadows and outlines");
         if (record.Blocks.Contains("SoLd") || record.Blocks.Contains("SoLE") || record.Blocks.Contains("PlLd")) Note("smart objects");
-        if (record.Blocks.Contains("vmsk") || record.Blocks.Contains("vsms")) Note("vector shapes and masks");
+        if (record.Blocks.Contains("vmsk") || record.Blocks.Contains("vsms")) Note("vector shapes and masks, which became pixels");
     }
 
     private bool AddRaster(EditorLayer layer, Record record)
     {
         if (record.Blocks.Overlaps(Adjustments)) { Note("adjustment layers, which were left out"); return false; }
-        if (record.Area.IsEmpty && (record.Solid.HasValue || record.Blocks.Contains("GdFl") || record.Blocks.Contains("PtFl")))
+        if (record.Area.IsEmpty && (record.Blocks.Contains("SoCo") || record.Blocks.Contains("GdFl") || record.Blocks.Contains("PtFl")))
         {
-            Note("fill layers");
-            bool shape = (record.Blocks.Contains("vmsk") || record.Blocks.Contains("vsms")) && !record.HasMask;
-            if (!record.Solid.HasValue || shape) { Note("shapes or fills, some of which were left out"); return false; }
-            layer.Raster = new Bitmap(Size.Width, Size.Height, PixelFormat.Format32bppArgb);
-            using (Graphics graphics = Graphics.FromImage(layer.Raster)) graphics.Clear(record.Solid.Value);
-            return true;
+            Note("fill layers, which became ordinary layers");
+            var fill = new Bitmap(Size.Width, Size.Height, PixelFormat.Format32bppArgb);
+            bool painted = false;
+            try
+            {
+                if (record.Solid.HasValue)
+                {
+                    using (Graphics graphics = Graphics.FromImage(fill)) graphics.Clear(record.Solid.Value);
+                    painted = true;
+                }
+                else if (record.Gradient != null)
+                {
+                    RectangleF bounds;
+                    VectorCoverage(record, out bounds);
+                    painted = PaintGradient(fill, record, Get(record.Gradient, "Algn", true) ? bounds : new RectangleF(PointF.Empty, Size));
+                }
+            }
+            finally { if (!painted) fill.Dispose(); }
+            if (!painted) Note("pattern fills, which were left out");
+            else layer.Raster = fill;
+            return painted;
         }
         if (record.Area.IsEmpty)
         {
@@ -19997,12 +21079,12 @@ internal sealed class PsdFile : IDisposable
             return true;
         }
         RasterTransform.Validate(record.Area.Size);
-        int colors = mode == 3 ? 3 : mode == 4 ? 4 : 1;
+        int colors = mode == 3 || mode == 9 ? 3 : mode == 4 ? 4 : 1;
         var planes = new byte[colors + 1][];
         System.Threading.Tasks.Parallel.For(0, record.Ids.Count, i =>
         {
             int id = record.Ids[i] == -1 ? colors : record.Ids[i];
-            if (id >= 0 && id <= colors && (id < colors || record.Ids[i] == -1)) planes[id] = Unpack(record.Planes[i], record.Area.Size);
+            if (id >= 0 && id <= colors && (id < colors || record.Ids[i] == -1)) planes[id] = Unpack(record.Planes[i], record.Area.Size, id < colors);
         });
         int[] pixels = Combine(planes, record.Area.Width * record.Area.Height);
         Bitmap whole = Picture(pixels, record.Area.Size);
@@ -20032,7 +21114,7 @@ internal sealed class PsdFile : IDisposable
         if (!record.MaskArea.IsEmpty)
         {
             RasterTransform.Validate(record.MaskArea.Size);
-            byte[] plane = Unpack(record.Planes[index], record.MaskArea.Size);
+            byte[] plane = Unpack(record.Planes[index], record.MaskArea.Size, false);
             Rectangle inside = Rectangle.Intersect(extent, record.MaskArea);
             for (int y = inside.Top; y < inside.Bottom; y++)
                 for (int x = inside.Left; x < inside.Right; x++)
@@ -20044,6 +21126,26 @@ internal sealed class PsdFile : IDisposable
         layer.OverflowMask = whole;
         layer.OverflowMaskLocation = extent.Location;
         layer.Mask = CanvasPixels.Translate(whole, Size, extent.Location);
+    }
+
+    private static double Intensity(double linear)
+    {
+        return linear <= .0031308 ? 12.92 * linear : 1.055 * Math.Pow(linear, 1 / 2.4) - .055;
+    }
+
+    // Lab uses the light of a 5000 K print booth, sRGB that of a 6500 K screen.
+    private static int FromLab(int lightness, int a, int b)
+    {
+        double y = (lightness / 2.55 + 16) / 116, x = y + (a - 128) / 500.0, z = y - (b - 128) / 200.0;
+        x = .96422 * Inverse(x); y = Inverse(y); z = .82521 * Inverse(z);
+        return PickerColor.Byte(255 * Intensity(3.1338561 * x - 1.6168667 * y - .4906146 * z)) << 16 |
+            PickerColor.Byte(255 * Intensity(-.9787684 * x + 1.9161415 * y + .0334540 * z)) << 8 |
+            PickerColor.Byte(255 * Intensity(.0719453 * x - .2289914 * y + 1.4052427 * z));
+    }
+
+    private static double Inverse(double value)
+    {
+        return value > 6 / 29.0 ? value * value * value : (value - 16 / 116.0) * 108 / 841;
     }
 
     private static int Gray(int value) { return unchecked((int)0xFF000000) | value * 0x010101; }
@@ -20058,25 +21160,32 @@ internal sealed class PsdFile : IDisposable
         below.Visible = true;
         try { using (Bitmap shape = LayerCompositor.Render(Size, new[] { below })) cover = SelectionPixels.Read(shape, canvas); }
         finally { below.Visible = visible; }
+        var alpha = new byte[cover.Length];
+        for (int i = 0; i < cover.Length; i++) alpha[i] = (byte)((uint)cover[i] >> 24);
+        Restrict(layer, alpha);
+    }
+
+    // Adds a limit to the mask of the layer.
+    private void Restrict(EditorLayer layer, byte[] coverage)
+    {
+        var canvas = new Rectangle(Point.Empty, Size);
         int[] mask = layer.Mask == null ? null : SelectionPixels.Read(layer.Mask, canvas);
-        for (int i = 0; i < cover.Length; i++)
-        {
-            int alpha = (int)((uint)cover[i] >> 24);
-            cover[i] = Gray(mask == null ? alpha : (alpha * Reveal(mask[i]) + 127) / 255);
-        }
+        var pixels = new int[coverage.Length];
+        for (int i = 0; i < pixels.Length; i++)
+            pixels[i] = Gray(mask == null ? coverage[i] : (coverage[i] * Reveal(mask[i]) + 127) / 255);
         if (layer.Mask == null) layer.Mask = new Bitmap(Size.Width, Size.Height, PixelFormat.Format32bppArgb);
-        SelectionPixels.Write(layer.Mask, canvas, cover);
+        SelectionPixels.Write(layer.Mask, canvas, pixels);
     }
 
     private void ReadMerged(Input input, int channels, bool transparency)
     {
-        int colors = mode == 3 ? 3 : mode == 4 ? 4 : 1, compression = input.Short();
+        int colors = mode == 3 || mode == 9 ? 3 : mode == 4 ? 4 : 1, compression = input.Short();
         int used = Math.Min(channels, transparency ? colors + 1 : colors);
         if (used < colors || compression != 0 && compression != 1)
             throw new InvalidDataException("This Photoshop document has no picture that Sindri can read.");
         int rowBytes = Size.Width * depth / 8;
         var planes = new byte[colors + 1][];
-        int counts = compression == 1 ? input.Take(checked(2 * Size.Height * channels)) : 0;
+        int wide = input.Large ? 4 : 2, counts = compression == 1 ? input.Take(checked(wide * Size.Height * channels)) : 0;
         for (int channel = 0; channel < used; channel++)
         {
             var raw = new byte[checked(rowBytes * Size.Height)];
@@ -20084,11 +21193,11 @@ internal sealed class PsdFile : IDisposable
             else
                 for (int y = 0; y < Size.Height; y++)
                 {
-                    int count = input.Data[counts] << 8 | input.Data[counts + 1];
-                    counts += 2;
+                    int count = RowLength(input.Data, counts, wide);
+                    counts += wide;
                     UnpackRow(input.Data, input.Take(count), count, raw, y * rowBytes, rowBytes);
                 }
-            planes[channel] = ToBytes(raw);
+            planes[channel] = ToBytes(raw, channel < colors);
         }
         int[] pixels = Combine(planes, Size.Width * Size.Height);
         if (planes[colors] != null)
@@ -20116,20 +21225,36 @@ internal sealed class PsdFile : IDisposable
             if (palette != null) { int index = r; r = palette[index]; g = palette[index + 256]; b = palette[index + 512]; }
             // Ink is stored inverted, so this is the plain CMYK conversion.
             if (black != null) { int k = black[i]; r = r * k / 255; g = g * k / 255; b = b * k / 255; }
-            pixels[i] = (alpha == null ? 255 : alpha[i]) << 24 | r << 16 | g << 8 | b;
+            pixels[i] = (alpha == null ? 255 : alpha[i]) << 24 | (mode == 9 ? FromLab(r, g, b) : r << 16 | g << 8 | b);
         }
         return pixels;
     }
 
-    private byte[] ToBytes(byte[] raw)
+    private byte[] ToBytes(byte[] raw, bool color)
     {
         if (depth == 8) return raw;
+        if (depth == 32)
+        {
+            // Colors are stored as light intensity. Opacity and masks are plain fractions.
+            var bytes = new byte[raw.Length / 4];
+            System.Threading.Tasks.Parallel.For(0, 16, part =>
+            {
+                var number = new byte[4];
+                for (int i = (int)((long)bytes.Length * part / 16), end = (int)((long)bytes.Length * (part + 1) / 16); i < end; i++)
+                {
+                    for (int j = 0; j < 4; j++) number[3 - j] = raw[4 * i + j];
+                    double value = BitConverter.ToSingle(number, 0);
+                    bytes[i] = (byte)PickerColor.Byte(255 * (color ? Intensity(value) : value));
+                }
+            });
+            return bytes;
+        }
         var plane = new byte[raw.Length / 2];
         for (int i = 0; i < plane.Length; i++) plane[i] = (byte)(((raw[2 * i] << 8 | raw[2 * i + 1]) * 255 + 32767) / 65535);
         return plane;
     }
 
-    private byte[] Unpack(byte[] source, Size size)
+    private byte[] Unpack(byte[] source, Size size, bool color)
     {
         int rowBytes = size.Width * depth / 8;
         var raw = new byte[checked(rowBytes * size.Height)];
@@ -20142,12 +21267,12 @@ internal sealed class PsdFile : IDisposable
         }
         else if (compression == 1)
         {
-            int at = 2 + 2 * size.Height;
+            int wide = document.Large ? 4 : 2, at = checked(2 + wide * size.Height);
             if (source.Length < at) throw Damaged();
             for (int y = 0; y < size.Height; y++)
             {
-                int count = source[2 + 2 * y] << 8 | source[3 + 2 * y];
-                if (count > source.Length - at) throw Damaged();
+                int count = RowLength(source, 2 + wide * y, wide);
+                if (count < 0 || count > source.Length - at) throw Damaged();
                 UnpackRow(source, at, count, raw, y * rowBytes, rowBytes);
                 at += count;
             }
@@ -20167,7 +21292,16 @@ internal sealed class PsdFile : IDisposable
                 for (int y = 0; y < size.Height; y++)
                 {
                     int start = y * rowBytes, end = start + rowBytes;
-                    if (depth == 8) for (int i = start + 1; i < end; i++) raw[i] += raw[i - 1];
+                    if (depth != 16) for (int i = start + 1; i < end; i++) raw[i] += raw[i - 1];
+                    if (depth == 8) continue;
+                    if (depth == 32)
+                    {
+                        // The four bytes of each number are kept in four separate runs.
+                        var row = new byte[rowBytes];
+                        for (int i = 0; i < size.Width; i++)
+                            for (int j = 0; j < 4; j++) row[4 * i + j] = raw[start + j * size.Width + i];
+                        row.CopyTo(raw, start);
+                    }
                     else
                         for (int i = start + 2; i < end; i += 2)
                         {
@@ -20178,7 +21312,13 @@ internal sealed class PsdFile : IDisposable
                 }
         }
         else throw Damaged();
-        return ToBytes(raw);
+        return ToBytes(raw, color);
+    }
+
+    private static int RowLength(byte[] data, int at, int wide)
+    {
+        int length = data[at] << 8 | data[at + 1];
+        return wide == 2 ? length : length << 16 | data[at + 2] << 8 | data[at + 3];
     }
 
     private static void UnpackRow(byte[] source, int at, int count, byte[] target, int to, int length)
