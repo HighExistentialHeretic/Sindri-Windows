@@ -14628,13 +14628,13 @@ internal sealed partial class CanvasView
         {
             var bounds = new RectangleF((float)viewport.Left, (float)viewport.Top,
                 (float)(image.Width * viewport.Scale), (float)(image.Height * viewport.Scale));
-            PaintCanvasSurround(graphics, clip, bounds);
+            PaintCanvasSurround(graphics, clip, bounds, size);
             PaintImage(graphics, bounds, clip);
         }
         finally { viewport.Layout(ClientSize, image.Size); }
     }
 
-    private void PaintCanvasSurround(Graphics graphics, Rectangle clip, RectangleF imageBounds)
+    private void PaintCanvasSurround(Graphics graphics, Rectangle clip, RectangleF imageBounds, Size size)
     {
         // The opaque checkerboard covers the interior before the image is drawn.
         Rectangle inside = Rectangle.Intersect(clip, Rectangle.FromLTRB(
@@ -14642,22 +14642,23 @@ internal sealed partial class CanvasView
             (int)Math.Floor(imageBounds.Right) - 1, (int)Math.Floor(imageBounds.Bottom) - 1));
         if (inside.Width <= 0 || inside.Height <= 0)
         {
-            PaintSurroundStrip(graphics, clip);
+            PaintSurroundStrip(graphics, clip, size);
             return;
         }
 
-        PaintSurroundStrip(graphics, Rectangle.FromLTRB(clip.Left, clip.Top, clip.Right, inside.Top));
-        PaintSurroundStrip(graphics, Rectangle.FromLTRB(clip.Left, inside.Bottom, clip.Right, clip.Bottom));
-        PaintSurroundStrip(graphics, Rectangle.FromLTRB(clip.Left, inside.Top, inside.Left, inside.Bottom));
-        PaintSurroundStrip(graphics, Rectangle.FromLTRB(inside.Right, inside.Top, clip.Right, inside.Bottom));
+        PaintSurroundStrip(graphics, Rectangle.FromLTRB(clip.Left, clip.Top, clip.Right, inside.Top), size);
+        PaintSurroundStrip(graphics, Rectangle.FromLTRB(clip.Left, inside.Bottom, clip.Right, clip.Bottom), size);
+        PaintSurroundStrip(graphics, Rectangle.FromLTRB(clip.Left, inside.Top, inside.Left, inside.Bottom), size);
+        PaintSurroundStrip(graphics, Rectangle.FromLTRB(inside.Right, inside.Top, clip.Right, inside.Bottom), size);
     }
 
-    private void PaintSurroundStrip(Graphics graphics, Rectangle strip)
+    private void PaintSurroundStrip(Graphics graphics, Rectangle strip, Size size)
     {
         if (strip.Width <= 0 || strip.Height <= 0) return;
         if (InteractiveResize)
         {
             EditorTheme.PaintSurface(this, graphics, strip, BackColor);
+            ChristmasArt.PaintWorkspace(graphics, size, strip, true);
             return;
         }
         Point origin;
@@ -14669,7 +14670,10 @@ internal sealed partial class CanvasView
             if (canvasSurround != null) canvasSurround.Dispose();
             canvasSurround = new Bitmap(ClientSize.Width, ClientSize.Height, PixelFormat.Format32bppPArgb);
             using (var surface = Graphics.FromImage(canvasSurround))
+            {
                 EditorTheme.PaintSurface(this, surface, ClientRectangle, BackColor);
+                ChristmasArt.PaintWorkspace(surface, ClientSize, ClientRectangle, false);
+            }
             surroundOrigin = origin;
             surroundWindowSize = windowSize;
             surroundColor = BackColor;
@@ -14697,7 +14701,7 @@ internal sealed partial class CanvasView
         if (InteractiveResize)
         {
             // The control is already double-buffered. Avoid two new full-size bitmaps per frame.
-            PaintCanvasSurround(e.Graphics, e.ClipRectangle, bounds);
+            PaintCanvasSurround(e.Graphics, e.ClipRectangle, bounds, ClientSize);
             PaintImage(e.Graphics, bounds, e.ClipRectangle);
             return;
         }
@@ -14713,7 +14717,7 @@ internal sealed partial class CanvasView
         {
             using (var graphics = Graphics.FromImage(canvasBackdrop))
             {
-                PaintCanvasSurround(graphics, ClientRectangle, bounds);
+                PaintCanvasSurround(graphics, ClientRectangle, bounds, ClientSize);
                 PaintImage(graphics, bounds, ClientRectangle);
             }
             canvasBackdropValid = true;
@@ -15001,7 +15005,7 @@ internal sealed partial class CanvasView
                 graphics.SetClip(dirty);
                 var bounds = new RectangleF((float)viewport.Left, (float)viewport.Top,
                     (float)(image.Width * viewport.Scale), (float)(image.Height * viewport.Scale));
-                PaintCanvasSurround(graphics, dirty, bounds);
+                PaintCanvasSurround(graphics, dirty, bounds, ClientSize);
                 PaintImage(graphics, bounds, dirty, true);
             }
         }
@@ -17075,11 +17079,12 @@ internal sealed partial class SindriWindow
 
     private void AddStartActions(Panel workspace)
     {
-        startPage = new Panel { Dock = DockStyle.Fill, BackColor = EditorTheme.Canvas, AllowDrop = true };
+        startPage = new BufferedPanel { Dock = DockStyle.Fill, BackColor = EditorTheme.Canvas, AllowDrop = true };
         startPage.DragEnter += PreviewDragEnter;
         startPage.DragDrop += PreviewDragDrop;
         var startActions = EditorTheme.Actions();
         EditorTheme.ApplySurface(startPage, EditorTheme.Canvas);
+        startPage.Paint += (sender, e) => ChristmasArt.PaintWorkspace(e.Graphics, startPage.ClientSize, e.ClipRectangle, ResizingWindow);
         EditorTheme.ApplySurface(startActions, EditorTheme.Canvas);
         startActions.WrapContents = true;
         startActions.AutoScroll = false;
@@ -17098,6 +17103,7 @@ internal sealed partial class SindriWindow
         {
             startActions.MaximumSize = new Size(Math.Max(1, startPage.ClientSize.Width), 0);
             center();
+            if (EditorTheme.Current.Festive) startPage.Invalidate();
         };
         startActions.SizeChanged += delegate { center(); };
         startPage.Controls.Add(startActions);
@@ -17406,7 +17412,7 @@ internal static class DisplayScalePreference
 internal sealed class CenteredUpdateMenuStrip : MenuStrip
 {
     private ToolStripItem update, previous;
-    private readonly ToolStripLabel counter = new ToolStripLabel("#12") {
+    private readonly ToolStripLabel counter = new ToolStripLabel("#13") {
         Name = "UpdateNumber", ToolTipText = "Installed update", AccessibleName = "Installed update number"
     };
 
@@ -18727,7 +18733,8 @@ internal static class EditorTheme
         {
             Color tone = e.ToolStrip is MenuStrip || e.ToolStrip is StatusStrip ? Input : Surface;
             PaintSurface(e.ToolStrip, e.Graphics, e.AffectedBounds, tone);
-            if (!(e.ToolStrip is StatusStrip)) ChristmasArt.Paint(e.ToolStrip, e.Graphics, e.AffectedBounds);
+            if (e.ToolStrip is StatusStrip) ChristmasArt.PaintFooter(e.ToolStrip, e.Graphics, e.AffectedBounds);
+            else ChristmasArt.Paint(e.ToolStrip, e.Graphics, e.AffectedBounds);
         }
 
         protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e)
@@ -19053,7 +19060,10 @@ internal static class ChristmasArt
 {
     private const float Detail = 1.5f; // The artwork is stored one and a half times as large as it is designed.
     private static readonly Rectangle LeftGarland = new Rectangle(0, 160, 216, 90), RightGarland = new Rectangle(0, 0, 822, 150),
-        Corner = new Rectangle(226, 160, 351, 500), Tree = new Rectangle(587, 160, 354, 594);
+        Corner = new Rectangle(226, 160, 351, 500), Tree = new Rectangle(587, 160, 354, 594),
+        Hanging = new Rectangle(951, 0, 430, 760), TopRun = new Rectangle(0, 770, 1900, 112), TopEnd = new Rectangle(1110, 1170, 700, 112),
+        Snow = new Rectangle(0, 890, 1700, 130), MoreSnow = new Rectangle(0, 1030, 1400, 130), Footer = new Rectangle(0, 1170, 1100, 112),
+        RightCluster = new Rectangle(0, 1290, 860, 470), LeftCluster = new Rectangle(870, 1290, 640, 330);
     private static readonly Lazy<Bitmap> sheet = new Lazy<Bitmap>(() => EditorTheme.ReadArtwork("Christmas.png"));
     private static readonly Dictionary<Rectangle, Bitmap> scaled = new Dictionary<Rectangle, Bitmap>();
 
@@ -19098,16 +19108,59 @@ internal static class ChristmasArt
         {
             graphics.TranslateTransform(-origin.X, -origin.Y);
             Rectangle corner = window.ChristmasCorner();
-            if (corner.IntersectsWith(area)) Draw(graphics, Corner, corner, area);
+            if (corner.IntersectsWith(area) && !window.IsStartPage(control)) Draw(graphics, Corner, corner, area);
             float scale;
             Rectangle button = window.ChristmasGarland(control, out scale);
             if (button.IsEmpty) return;
             int gap = (int)Math.Round(7 * scale);
             Size left = Scale(LeftGarland, scale), right = Scale(RightGarland, scale);
-            Draw(graphics, LeftGarland, new Rectangle(new Point(button.Left + gap / 2 - left.Width, 0), left), area);
+            int start = button.Left + gap / 2 - left.Width, end = button.Right + gap + right.Width;
+            if (control is MenuStrip)
+            {
+                // The rest of the bar gets lighter greens behind the menus. They stay inside the bar.
+                float light = Math.Min(scale, control.Height * Detail / 82f);
+                Size run = Scale(TopRun, light), rest = Scale(TopEnd, light);
+                Draw(graphics, TopRun, new Rectangle(new Point(start + (int)(60 * light) - run.Width, 0), run), area);
+                if (end < size.Width) Draw(graphics, TopEnd, new Rectangle(new Point(size.Width + (int)(40 * light) - rest.Width, 0), rest),
+                    Rectangle.Intersect(area, Rectangle.FromLTRB(end - right.Width / 4, 0, size.Width, size.Height)));
+            }
+            Draw(graphics, LeftGarland, new Rectangle(new Point(start, 0), left), area);
             Draw(graphics, RightGarland, new Rectangle(new Point(button.Right + gap, 0), right), area);
         }
         finally { graphics.Restore(saved); }
+    }
+
+    private static float workspaceScale;
+
+    // Snow, branches and lights around the picture. The picture lies in front of them.
+    internal static void PaintWorkspace(Graphics graphics, Size size, Rectangle area, bool resizing)
+    {
+        if (!EditorTheme.Current.Festive || sheet.Value == null) return;
+        // While the window is being dragged, the pictures keep their size so that it stays smooth.
+        if (!resizing || workspaceScale == 0) workspaceScale = Math.Min(size.Width / 1750f, size.Height / 1080f) * Detail;
+        float scale = workspaceScale;
+        if (scale < .3f) return;
+        GraphicsState saved = graphics.Save();
+        try
+        {
+            graphics.CompositingMode = CompositingMode.SourceOver;
+            foreach (Rectangle source in new[] { Hanging, Snow, MoreSnow, LeftCluster, RightCluster })
+            {
+                Size part = Scale(source, scale);
+                bool left = source == Snow || source == LeftCluster;
+                Draw(graphics, source, new Rectangle(new Point(left ? 0 : size.Width - part.Width,
+                    source == Hanging ? 0 : size.Height - part.Height), part), area);
+            }
+        }
+        finally { graphics.Restore(saved); }
+    }
+
+    // The greens below the gold line begin after the status text, so narrow windows leave them out.
+    internal static void PaintFooter(Control bar, Graphics graphics, Rectangle area)
+    {
+        if (!EditorTheme.Current.Festive || sheet.Value == null) return;
+        Size size = Scale(Footer, bar.Height * Detail / 74f);
+        if (size.Width < bar.Width * 6 / 10) Draw(graphics, Footer, new Rectangle(new Point(bar.Width + bar.Height - size.Width, 0), size), area);
     }
 
     internal static Rectangle CornerBounds(int width, int bottom, int railContent, int optionContent)
@@ -19144,6 +19197,9 @@ internal sealed partial class SindriWindow
         EditorTheme.SurfaceGeometry(control, out origin, out size);
         return new Rectangle(origin, control.Size);
     }
+
+    // The start page has its own decorations where the tool settings would be.
+    internal bool IsStartPage(Control control) { return control == startPage; }
 
     internal Rectangle ChristmasCorner()
     {
