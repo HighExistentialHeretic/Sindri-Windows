@@ -647,7 +647,8 @@ internal sealed partial class SindriWindow : EditorScaledForm, IMessageFilter
 
     private void CopyImage()
     {
-        using (Bitmap selected = selection != null ? SelectionPixels.Copy(Image, selection) :
+        using (Bitmap content = selection == null ? null : RenderActiveContent())
+        using (Bitmap selected = selection != null ? SelectionPixels.Copy(content ?? Image, selection) :
             NeedsProject() && (layerComposite == null || composingLayers) ? LayerCompositor.Render(canvasSize, layers) : null)
         using (var png = new MemoryStream())
         {
@@ -660,6 +661,22 @@ internal sealed partial class SindriWindow : EditorScaledForm, IMessageFilter
             Clipboard.SetDataObject(data, true, 5, 50);
         }
         status.Text = selection == null ? "Copied image to clipboard" : "Copied selected pixels to clipboard";
+    }
+
+    // Text and groups have no pixels of their own, so they are drawn first. Null means that Image already holds them.
+    private Bitmap RenderActiveContent()
+    {
+        if (activeLayer == null || editingMask || activeLayer.Raster != null) return null;
+        SyncTextLayers();
+        return LayerCompositor.Render(canvasSize, new[] { Borrow(activeLayer, LayerBlend.Normal, 100, true) });
+    }
+
+    // Shares the layer's pixels. The result must not be disposed.
+    private static EditorLayer Borrow(EditorLayer layer, LayerBlend blend, int opacity, bool visible)
+    {
+        return new EditorLayer(layer.Name) { Raster = layer.Raster, Mask = layer.Mask, Text = layer.Text,
+            Children = layer.Children, OverflowRaster = layer.OverflowRaster, OverflowLocation = layer.OverflowLocation,
+            OverflowMask = layer.OverflowMask, OverflowMaskLocation = layer.OverflowMaskLocation, Blend = blend, Opacity = opacity, Visible = visible };
     }
 
     private void PasteImage()
@@ -713,9 +730,40 @@ internal sealed partial class SindriWindow : EditorScaledForm, IMessageFilter
         using (Graphics graphics = Graphics.FromImage(paper))
             graphics.Clear(Color.White);
 
-        var backgroundLayer = new EditorLayer("Background") { Raster = paper };
+        var backgroundLayer = new EditorLayer("Background") { Raster = paper,
+            // White behind a see-through picture would end up in the saved file, so there it starts hidden.
+            Visible = !HasTransparency(picture) };
         var pictureLayer = new EditorLayer("Layer 1") { Raster = picture };
         AddDocument(name, path, picture.Size, new List<EditorLayer> { backgroundLayer, pictureLayer }, pictureLayer, modified);
+    }
+
+    private static bool HasTransparency(Bitmap bitmap)
+    {
+        return AnyPixel(bitmap, pixel => (uint)pixel >> 24 != 255);
+    }
+
+    private static bool AnyPixel(Bitmap bitmap, Predicate<int> test)
+    {
+        for (int y = 0; y < bitmap.Height; y++)
+            if (Array.Exists(SelectionPixels.Read(bitmap, new Rectangle(0, y, bitmap.Width, 1)), test)) return true;
+        return false;
+    }
+
+    // The white layer that Sindri puts under an opened picture, as long as nothing was painted on it.
+    private static bool IsBlankPaper(EditorLayer layer)
+    {
+        return layer.Name == "Background" && layer.Raster != null && layer.Mask == null && !layer.Locked &&
+            layer.Opacity == 100 && layer.Blend == LayerBlend.Normal &&
+            !AnyPixel(layer.Raster, pixel => (uint)pixel >> 24 != 0 && (pixel & 0xFFFFFF) != 0xFFFFFF);
+    }
+
+    // An opened picture on its blank paper has nothing that an ordinary image file cannot hold.
+    private bool IsPlainPicture()
+    {
+        if (layers.Count != 2) return false;
+        EditorLayer picture = layers[1];
+        return picture.Raster != null && picture.Mask == null && picture.Visible && !picture.Locked &&
+            picture.Opacity == 100 && picture.Blend == LayerBlend.Normal && IsBlankPaper(layers[0]);
     }
 
     private void SetImage(Bitmap bitmap, string name, string path, bool modified, bool resetView = true)
@@ -741,11 +789,11 @@ internal sealed partial class SindriWindow : EditorScaledForm, IMessageFilter
         string path = sourcePath;
         SyncTextLayers();
         bool project = TextProject.IsProject(path) || PsdFile.IsPsd(path);
-        bool layered = NeedsProject();
-        if (saveAs || !project && (!ImageFiles.CanWrite(path) || layered))
+        bool layered = NeedsProject(), needsLayers = layered && !IsPlainPicture();
+        if (saveAs || !project && (!ImageFiles.CanWrite(path) || needsLayers || ImageFiles.HasSeveralFrames(path)))
         {
             int format = PsdFile.IsPsd(path) ? PsdFile.FilterIndex :
-                project || layered ? TextProject.FilterIndex : ImageFiles.FilterIndex(path);
+                project || needsLayers ? TextProject.FilterIndex : ImageFiles.FilterIndex(path);
             path = ChooseOutput("Save as", ImageFiles.SaveFilter + "|" + TextProject.Filter + "|" + PsdFile.Filter, format);
             if (path == null) return false;
             if (saveAs || !PathsMatch(path, sourcePath)) RequireSeparateOutput(path);
@@ -753,7 +801,13 @@ internal sealed partial class SindriWindow : EditorScaledForm, IMessageFilter
         if (TextProject.IsProject(path)) LayerProject.Save(path, canvasSize, layers, activeLayer);
         else if (PsdFile.IsPsd(path)) PsdFile.Save(path, canvasSize, layers);
         else if (!layered) ImageFiles.Save(Image, path, 95, true);
-        else using (Bitmap flattened = LayerCompositor.Render(canvasSize, layers)) ImageFiles.Save(flattened, path, 95, true);
+        else using (Bitmap flattened = LayerCompositor.Render(canvasSize, layers))
+        {
+            Bitmap picture = activeLayer == null ? null : activeLayer.Raster;
+            if (picture != null && picture.HorizontalResolution > 0 && picture.VerticalResolution > 0)
+                flattened.SetResolution(picture.HorizontalResolution, picture.VerticalResolution);
+            ImageFiles.Save(flattened, path, 95, true);
+        }
         sourcePath = path;
         imageName = Path.GetFileNameWithoutExtension(path);
         dirty = false;
@@ -1106,6 +1160,31 @@ internal sealed partial class SindriWindow
         return menu;
     }
 
+    // The eraser, the retouching tools and the shape and fill tools each remember their own size, hardness and opacity.
+    // brushSize, brushHardness and drawingOpacity hold the values of the group in use.
+    private readonly int[][] toolSettings = { new[] { 12, 75, 100 }, new[] { 12, 75, 100 }, new[] { 12, 75, 100 } };
+    private int toolSettingsGroup = -1;
+
+    private int ToolSettingsGroup()
+    {
+        return ActiveTool == CanvasTool.Eraser ? 0 : RetouchStrokeSelected ? 1 :
+            ActiveTool >= CanvasTool.Bucket && ActiveTool <= CanvasTool.Polygon ? 2 : -1;
+    }
+
+    private void KeepToolSettings()
+    {
+        if (toolSettingsGroup >= 0) toolSettings[toolSettingsGroup] = new[] { brushSize, brushHardness, drawingOpacity };
+    }
+
+    private void SwitchToolSettings()
+    {
+        int group = ToolSettingsGroup();
+        if (group < 0 || group == toolSettingsGroup) return;
+        KeepToolSettings();
+        toolSettingsGroup = group;
+        brushSize = toolSettings[group][0]; brushHardness = toolSettings[group][1]; drawingOpacity = toolSettings[group][2];
+    }
+
     private void InitializeSelectionTools()
     {
         selectionTools.Items.AddRange(new[] { "Rectangle select", "Ellipse select", "Freehand lasso",
@@ -1117,6 +1196,7 @@ internal sealed partial class SindriWindow
         selectionTools.Width = 135;
         selectionTools.SelectedIndexChanged += delegate
         {
+            SwitchToolSettings();
             ToolShortcut shortcut = ShortcutFor(ActiveTool);
             if (shortcut != null) shortcut.Last = Array.IndexOf(shortcut.Tools, ActiveTool);
             CancelSelectionGesture();
@@ -1337,8 +1417,9 @@ internal sealed partial class SindriWindow
             }
             if (ActiveTool == CanvasTool.Wand)
             {
-                CommitSelectionGesture(PixelSelection.Wand(Image, pixel, wandTolerance, contiguous: wandContiguous,
-                    sampleSize: ColorSampleSizes[wandSampleSizeIndex]), "Magic wand selection");
+                using (Bitmap content = RenderActiveContent())
+                    CommitSelectionGesture(PixelSelection.Wand(content ?? Image, pixel, wandTolerance, contiguous: wandContiguous,
+                        sampleSize: ColorSampleSizes[wandSampleSizeIndex]), "Magic wand selection");
                 return;
             }
             if (ActiveTool == CanvasTool.PolygonLasso)
@@ -1477,10 +1558,11 @@ internal sealed partial class SindriWindow
                     if (offset == Point.Empty) return;
                     if (selection == null) { MoveActiveLayer(offset); return; }
                     if (!RasterEditable()) return;
-                    PixelSelection moved = SelectionPixels.Move(Image, selection, offset);
+                    PixelSelection moved = MoveFloatingPixels(offset);
                     dirty = true;
                     SetSelection(moved);
                     RecordEdit("Move selected pixels");
+                    if (floating != null) floating.Revision = BitmapRevision.Read(Image);
                     RenderLayers();
                     UpdateStatus();
                 }
@@ -2089,8 +2171,113 @@ internal sealed partial class SindriWindow
         UpdateSelectionCursor(ModifierKeys);
     }
 
+    // Pixels that are being moved stay whole until the selection changes, so dragging them past the edge
+    // or across other pixels and back loses nothing.
+    private sealed class FloatingPixels
+    {
+        internal PixelSelection Placed;
+        internal byte[] Coverage;
+        internal Rectangle Source, UnderArea;
+        internal int[] Lifted, Under;
+        internal Point Offset;
+        internal Bitmap Image, Overflow;
+        internal Point OverflowLocation;
+        internal long Revision;
+        internal bool Spilled;
+    }
+
+    private FloatingPixels floating;
+
+    private void DropFloatingPixels()
+    {
+        if (floating != null && floating.Overflow != null) floating.Overflow.Dispose();
+        floating = null;
+    }
+
+    private PixelSelection MoveFloatingPixels(Point delta)
+    {
+        Bitmap image = Image;
+        var canvas = new Rectangle(Point.Empty, image.Size);
+        if (floating == null || floating.Placed != selection || floating.Image != image ||
+            floating.Revision != BitmapRevision.Read(image))
+        {
+            DropFloatingPixels();
+            Rectangle source = selection.Bounds;
+            int[] lifted = SelectionPixels.Read(image, source), rest = (int[])lifted.Clone();
+            var coverage = new byte[lifted.Length];
+            for (int i = 0; i < lifted.Length; i++)
+            {
+                coverage[i] = selection.Coverage[(source.Y + i / source.Width) * selection.Width + source.X + i % source.Width];
+                if (coverage[i] != 0) rest[i] = SelectionPixels.WithCoverage(rest[i], 255 - coverage[i]);
+                lifted[i] = coverage[i] == 0 ? 0 : SelectionPixels.WithCoverage(lifted[i], coverage[i]);
+            }
+            floating = new FloatingPixels { Image = image, Source = source, Coverage = coverage, Lifted = lifted };
+            if (!editingMask && activeLayer.OverflowRaster != null)
+            {
+                floating.Overflow = LayerCompositor.Clone(activeLayer.OverflowRaster);
+                floating.OverflowLocation = activeLayer.OverflowLocation;
+            }
+            SelectionPixels.Write(image, source, rest);
+        }
+        else if (!floating.UnderArea.IsEmpty) SelectionPixels.Write(image, floating.UnderArea, floating.Under);
+
+        FloatingPixels moving = floating;
+        moving.Offset.Offset(delta);
+        Rectangle target = moving.Source;
+        target.Offset(moving.Offset);
+        moving.UnderArea = Rectangle.Intersect(target, canvas);
+        var placed = new byte[canvas.Width * canvas.Height];
+        if (!moving.UnderArea.IsEmpty)
+        {
+            Rectangle area = moving.UnderArea;
+            moving.Under = SelectionPixels.Read(image, area);
+            var result = (int[])moving.Under.Clone();
+            for (int i = 0; i < result.Length; i++)
+            {
+                int x = area.X + i % area.Width, y = area.Y + i / area.Width;
+                int from = (y - target.Y) * target.Width + x - target.X;
+                result[i] = SelectionPixels.Composite(result[i], moving.Lifted[from]);
+                placed[y * canvas.Width + x] = moving.Coverage[from];
+            }
+            SelectionPixels.Write(image, area, result);
+        }
+        if (!editingMask) StoreSpilledPixels(moving, target, canvas);
+        moving.Placed = new PixelSelection(canvas.Width, canvas.Height, placed);
+        moving.Revision = BitmapRevision.Read(image);
+        return moving.Placed;
+    }
+
+    // What lies past the edge of the canvas stays on the layer, like the rest of a moved layer.
+    private void StoreSpilledPixels(FloatingPixels moving, Rectangle target, Rectangle canvas)
+    {
+        bool spills = false;
+        for (int i = 0; i < moving.Lifted.Length && !spills; i++)
+            spills = moving.Lifted[i] != 0 && !canvas.Contains(target.X + i % target.Width, target.Y + i / target.Width);
+        if (!spills && !moving.Spilled) return;
+        Bitmap outside = null;
+        Point location = moving.OverflowLocation;
+        if (spills)
+        {
+            Rectangle extent = target;
+            if (moving.Overflow != null) extent = Rectangle.Union(extent, new Rectangle(location, moving.Overflow.Size));
+            outside = moving.Overflow == null ? new Bitmap(extent.Width, extent.Height, PixelFormat.Format32bppArgb) :
+                CanvasPixels.Translate(moving.Overflow, extent.Size, new Point(location.X - extent.X, location.Y - extent.Y));
+            location = extent.Location;
+            var area = new Rectangle(target.X - extent.X, target.Y - extent.Y, target.Width, target.Height);
+            int[] pixels = SelectionPixels.Read(outside, area);
+            for (int i = 0; i < pixels.Length; i++) pixels[i] = SelectionPixels.Composite(pixels[i], moving.Lifted[i]);
+            SelectionPixels.Write(outside, area, pixels);
+        }
+        else if (moving.Overflow != null) outside = LayerCompositor.Clone(moving.Overflow);
+        if (activeLayer.OverflowRaster != null) activeLayer.OverflowRaster.Dispose();
+        activeLayer.OverflowRaster = outside;
+        activeLayer.OverflowLocation = outside == null ? Point.Empty : location;
+        moving.Spilled = spills;
+    }
+
     private void SetSelection(PixelSelection value)
     {
+        if (floating != null && floating.Placed != value) DropFloatingPixels();
         if (value != null && value.Bounds.IsEmpty) value = null;
         GraphicsPath outline = value == null ? null : value.CreateOutline();
         preview.ReplaceSelectionOutline(outline);
@@ -2379,6 +2566,11 @@ internal sealed partial class SindriWindow
             UpdateEyedropperSample(pixel, imagePoint);
             samplingColor = drawingDrag = true;
             preview.Capture = true;
+            return;
+        }
+        if (activeLayer != null && !activeLayer.IsVisible)
+        {
+            ShowError("The layer \"" + activeLayer.Name + "\" is hidden, so you would not see your changes. Show the layer first.");
             return;
         }
         if (!RasterEditable()) return;
@@ -5056,40 +5248,6 @@ internal static class SelectionPixels
                     pixels[index] = WithCoverage(pixels[index], remove ? 255 - weight : weight);
                 }
         });
-    }
-
-    internal static PixelSelection Move(Bitmap image, PixelSelection selection, Point delta)
-    {
-        Rectangle source = selection.Bounds;
-        var target = source;
-        target.Offset(delta);
-        var imageBounds = new Rectangle(0, 0, image.Width, image.Height);
-        target.Intersect(imageBounds);
-        Rectangle affected = target.IsEmpty ? source : Rectangle.Union(source, target);
-        int[] original = Read(image, affected), result = (int[])original.Clone();
-        var coverage = new byte[selection.Coverage.Length];
-        for (int y = source.Top; y < source.Bottom; y++)
-            for (int x = source.Left; x < source.Right; x++)
-            {
-                int weight = selection.Coverage[y * selection.Width + x];
-                if (weight == 0) continue;
-                int index = (y - affected.Top) * affected.Width + x - affected.Left;
-                result[index] = WithCoverage(original[index], 255 - weight);
-            }
-        for (int y = target.Top; y < target.Bottom; y++)
-            for (int x = target.Left; x < target.Right; x++)
-            {
-                int sx = x - delta.X, sy = y - delta.Y;
-                byte weight = selection.Coverage[sy * selection.Width + sx];
-                if (weight == 0) continue;
-                int from = (sy - affected.Top) * affected.Width + sx - affected.Left;
-                int to = (y - affected.Top) * affected.Width + x - affected.Left;
-                result[to] = Composite(result[to], WithCoverage(original[from], weight));
-                coverage[y * selection.Width + x] = weight;
-            }
-        var moved = new PixelSelection(selection.Width, selection.Height, coverage);
-        Write(image, affected, result);
-        return moved;
     }
 
     internal static int WithCoverage(int pixel, int weight)
@@ -7819,6 +7977,7 @@ internal sealed partial class SindriWindow
 
     private bool RasterEditable()
     {
+        if (activeLayer != null && !activeLayer.IsVisible) { status.Text = "The selected layer is hidden. Show it before changing it."; return false; }
         if (activeLayer != null && !activeLayer.IsLocked && (editingMask ? activeLayer.Mask != null : activeLayer.Raster != null)) return true;
         status.Text = activeLayer != null && activeLayer.IsLocked ? "The selected layer is locked." : "Select a raster layer or edit a layer mask.";
         return false;
@@ -8180,6 +8339,142 @@ internal sealed partial class SindriWindow
         LayerChangedNamed("Remove layer mask");
     }
 
+    private static void FindHiddenLayers(System.Collections.Generic.IEnumerable<EditorLayer> stack, System.Collections.Generic.List<string> names)
+    {
+        foreach (EditorLayer layer in stack)
+        {
+            if (layer.Visible) { if (layer.Children != null) FindHiddenLayers(layer.Children, names); }
+            else if (!IsBlankPaper(layer) && (layer.Raster == null || !LayerAlphaBounds(layer.Raster).IsEmpty || layer.OverflowRaster != null))
+                names.Add(layer.Name);
+        }
+    }
+
+    private bool ConfirmHiddenLayers(System.Collections.Generic.IEnumerable<EditorLayer> stack, string title, string action)
+    {
+        var names = new System.Collections.Generic.List<string>();
+        FindHiddenLayers(stack, names);
+        if (names.Count == 0) return true;
+        string list = string.Join("\r\n• ", names.GetRange(0, Math.Min(8, names.Count)));
+        if (names.Count > 8) list += "\r\n• and " + (names.Count - 8) + " more";
+        return SindriNotice.Ask(this, title, (names.Count == 1 ? "This layer is hidden and will be deleted:" :
+            "These layers are hidden and will be deleted:") + "\r\n\r\n• " + list, action);
+    }
+
+    private static EditorLayer CreateMergedLayer(Size size, System.Collections.Generic.List<EditorLayer> below, EditorLayer lower, EditorLayer upper)
+    {
+        var pair = new System.Collections.Generic.List<EditorLayer>
+            { Borrow(lower, LayerBlend.Normal, lower.Opacity, lower.Visible), Borrow(upper, upper.Blend, upper.Opacity, upper.Visible) };
+        var merged = new EditorLayer("") { Raster = LayerCompositor.Render(size, pair), Blend = lower.Visible ? lower.Blend : LayerBlend.Normal };
+        try
+        {
+            if (lower.Blend != LayerBlend.Normal || upper.Blend != LayerBlend.Normal)
+            {
+                // Blend modes depend on the layers below. Keep the lower one when that looks the same.
+                // Otherwise the merged layer takes on the finished colors.
+                var stack = new System.Collections.Generic.List<EditorLayer>(below) { lower, upper };
+                using (Bitmap before = LayerCompositor.Render(size, stack))
+                {
+                    stack.RemoveRange(below.Count, 2);
+                    stack.Add(merged);
+                    bool same;
+                    using (Bitmap after = LayerCompositor.Render(size, stack)) same = LooksEqual(before, after);
+                    if (!same)
+                    {
+                        using (Bitmap backdrop = LayerCompositor.Render(size, below)) BakeDifference(backdrop, before, merged.Raster);
+                        merged.Blend = LayerBlend.Normal;
+                    }
+                }
+            }
+            MergeOverflow(size, pair, merged);
+            return merged;
+        }
+        catch { merged.Dispose(); throw; }
+    }
+
+    private static bool LooksEqual(Bitmap a, Bitmap b)
+    {
+        for (int y = 0; y < a.Height; y++)
+        {
+            var row = new Rectangle(0, y, a.Width, 1);
+            int[] first = SelectionPixels.Read(a, row), second = SelectionPixels.Read(b, row);
+            for (int x = 0; x < first.Length; x++)
+            {
+                int p = first[x], q = second[x];
+                if (p == q) continue;
+                int alpha = (int)((uint)p >> 24);
+                if (Math.Abs(alpha - (int)((uint)q >> 24)) > 2) return false;
+                for (int shift = 0; shift <= 16; shift += 8)
+                    if (Math.Abs(((p >> shift) & 255) - ((q >> shift) & 255)) * alpha > 2 * 255) return false;
+            }
+        }
+        return true;
+    }
+
+    // Finds the plain pixels that turn the backdrop into the finished picture.
+    private static void BakeDifference(Bitmap backdrop, Bitmap finished, Bitmap result)
+    {
+        for (int y = 0; y < finished.Height; y++)
+        {
+            var row = new Rectangle(0, y, finished.Width, 1);
+            int[] under = SelectionPixels.Read(backdrop, row), pixels = SelectionPixels.Read(finished, row);
+            for (int x = 0; x < pixels.Length; x++)
+            {
+                int a = under[x], b = pixels[x];
+                int underAlpha = (int)((uint)a >> 24), alpha = (int)((uint)b >> 24);
+                if (a == b) { pixels[x] = 0; continue; }
+                if (alpha == 255 || underAlpha == 0) continue;
+                double part = (alpha - underAlpha) / (255.0 - underAlpha);
+                if (part <= 0) { pixels[x] = 0; continue; }
+                int rgb = 0;
+                for (int shift = 0; shift <= 16; shift += 8)
+                {
+                    double color = (((b >> shift) & 255) * alpha - ((a >> shift) & 255) * underAlpha * (1 - part)) / (255 * part);
+                    rgb |= (int)Math.Round(Math.Min(255, Math.Max(0, color))) << shift;
+                }
+                pixels[x] = (int)Math.Round(255 * part) << 24 | rgb;
+            }
+            SelectionPixels.Write(result, row, pixels);
+        }
+    }
+
+    // Merges the parts of the two layers that lie outside the canvas.
+    private static void MergeOverflow(Size size, System.Collections.Generic.List<EditorLayer> pair, EditorLayer merged)
+    {
+        var canvas = new Rectangle(Point.Empty, size);
+        Rectangle extent = canvas;
+        foreach (EditorLayer layer in pair)
+            if (layer.Visible && layer.OverflowRaster != null)
+                extent = Rectangle.Union(extent, new Rectangle(layer.OverflowLocation, layer.OverflowRaster.Size));
+        if (extent == canvas) return;
+        RasterTransform.Validate(extent.Size);
+        var planes = new System.Collections.Generic.List<EditorLayer>();
+        try
+        {
+            foreach (EditorLayer layer in pair)
+            {
+                if (!layer.Visible) continue;
+                var plane = new EditorLayer("") { Blend = layer.Blend, Opacity = layer.Opacity };
+                planes.Add(plane);
+                Point location = Point.Empty;
+                using (Bitmap full = layer.Raster == null
+                    ? LayerCompositor.Render(size, new[] { Borrow(layer, LayerBlend.Normal, 100, true) })
+                    : layer.OverflowRaster == null ? LayerCompositor.Clone(layer.Raster) : layer.CaptureUnclippedRaster(canvas, out location))
+                    plane.Raster = CanvasPixels.Translate(full, extent.Size, new Point(location.X - extent.X, location.Y - extent.Y));
+                if (layer.Raster == null || layer.Mask == null) continue;
+                plane.Mask = new Bitmap(extent.Width, extent.Height, PixelFormat.Format32bppArgb);
+                using (Graphics g = Graphics.FromImage(plane.Mask)) g.Clear(Color.White);
+                if (layer.OverflowMask != null)
+                    CopyMask(layer.OverflowMask, plane.Mask, Point.Subtract(layer.OverflowMaskLocation, new Size(extent.Location)));
+                CopyMask(layer.Mask, plane.Mask, new Point(-extent.X, -extent.Y));
+            }
+            Bitmap outside = LayerCompositor.Render(extent.Size, planes);
+            if (LayerAlphaBounds(outside, new Rectangle(-extent.X, -extent.Y, size.Width, size.Height)).IsEmpty) { outside.Dispose(); return; }
+            merged.OverflowRaster = outside;
+            merged.OverflowLocation = extent.Location;
+        }
+        finally { foreach (EditorLayer plane in planes) plane.Dispose(); }
+    }
+
     private void MergeLayerDown()
     {
         if (!LayerEditable()) return;
@@ -8188,8 +8483,11 @@ internal sealed partial class SindriWindow
         if (index <= 0) return;
         EditorLayer lower = siblings[index - 1], upper = activeLayer;
         if (lower.IsLocked) { status.Text = "The layer below is locked."; return; }
-        Bitmap raster = LayerCompositor.Render(canvasSize, new[] { lower, upper });
-        var merged = new EditorLayer(upper.Name + " + " + lower.Name) { Raster = raster, Parent = upper.Parent };
+        if (!ConfirmHiddenLayers(new[] { lower, upper }, "Merge layers", "Merge anyway")) return;
+        SyncTextLayers();
+        EditorLayer merged = CreateMergedLayer(canvasSize, siblings.GetRange(0, index - 1), lower, upper);
+        merged.Name = upper.Name + " + " + lower.Name;
+        merged.Parent = upper.Parent;
         siblings.RemoveAt(index);
         siblings[index - 1] = merged;
         RemoveTextReferences(lower); RemoveTextReferences(upper);
@@ -8201,7 +8499,7 @@ internal sealed partial class SindriWindow
 
     private void FlattenLayers()
     {
-        if (canvasSize.IsEmpty) return;
+        if (canvasSize.IsEmpty || !ConfirmHiddenLayers(layers, "Flatten image", "Flatten anyway")) return;
         SyncTextLayers();
         Bitmap flattened = LayerCompositor.Render(canvasSize, layers);
         CancelSelectionGesture();
@@ -8906,7 +9204,7 @@ internal static class LayerCompositor
                         cancellation.ThrowIfCancellationRequested();
                         if (layer.Blend == LayerBlend.Normal && layer.Opacity == 100 && mask == null)
                         {
-                            using (Graphics g = Graphics.FromImage(result)) g.DrawImageUnscaled(raster, 0, 0);
+                            DrawPixels(result, raster);
                         }
                         else if (mask == null) Composite(result, raster, null, layer.Opacity, layer.Blend, cancellation);
                         else lock (mask) Composite(result, raster, mask, layer.Opacity, layer.Blend, cancellation);
@@ -8924,6 +9222,17 @@ internal static class LayerCompositor
             return result;
         }
         catch { result.Dispose(); throw; }
+    }
+
+    // A picture's own DPI must not change how many pixels it covers.
+    private static void DrawPixels(Bitmap target, Bitmap image)
+    {
+        using (Graphics g = Graphics.FromImage(target))
+        {
+            g.InterpolationMode = InterpolationMode.NearestNeighbor;
+            g.PixelOffsetMode = PixelOffsetMode.Half;
+            g.DrawImage(image, new Rectangle(Point.Empty, target.Size), 0, 0, image.Width, image.Height, GraphicsUnit.Pixel);
+        }
     }
 
     private static Bitmap CropPlane(Bitmap bitmap, Size canvas, Rectangle region)
@@ -9291,10 +9600,10 @@ internal sealed partial class SindriWindow
         if (ShouldProcessAsync)
         {
             ProcessLayerPlanes(target, (bitmap, token) => CanvasPixels.Translate(bitmap, size, offset), shift,
-                "Move layer", finished, size, offset);
+                "Move layer", finished, size, offset, true);
             return;
         }
-        ChangeLayerPlanes(target, bitmap => CanvasPixels.Translate(bitmap, size, offset), shift, size, offset);
+        ChangeLayerPlanes(target, bitmap => CanvasPixels.Translate(bitmap, size, offset), shift, size, offset, true);
         finished();
     }
 
@@ -9321,8 +9630,13 @@ internal sealed partial class SindriWindow
         }
         else if (reframe && source.Raster != null && !canvas.Contains(new Rectangle(offset, source.Raster.Size)))
         {
-            change.OverflowRaster = LayerCompositor.Clone(source.Raster);
-            change.OverflowLocation = offset;
+            Rectangle content = LayerAlphaBounds(source.Raster);
+            content.Offset(offset);
+            if (content.Width > 0 && !canvas.Contains(content))
+            {
+                change.OverflowRaster = LayerCompositor.Clone(source.Raster);
+                change.OverflowLocation = offset;
+            }
         }
         if (source.Mask == null || (!reframe && source.OverflowMask == null)) return;
 
@@ -11048,6 +11362,8 @@ internal sealed partial class SindriWindow
             writer.Write(eyedropperSampleSizeIndex);
             writer.Write(eyedropperAllLayers);
             writer.Write((byte)eraserMode);
+            KeepToolSettings();
+            foreach (int[] group in toolSettings) foreach (int value in group) writer.Write(value);
             return stream.ToArray();
         }
     }
@@ -11088,7 +11404,16 @@ internal sealed partial class SindriWindow
             eyedropperAllLayers = reader.BaseStream.Position == reader.BaseStream.Length || reader.ReadBoolean();
             int mode = version >= 2 && reader.BaseStream.Position < reader.BaseStream.Length ? reader.ReadByte() : 0;
             eraserMode = mode <= (int)EraserMode.Block ? (EraserMode)mode : EraserMode.Brush;
+            // Sessions from before separate settings give every tool the shared values.
+            bool separate = reader.BaseStream.Length - reader.BaseStream.Position >= 9 * sizeof(int);
+            for (int i = 0; i < toolSettings.Length; i++)
+                toolSettings[i] = new[] {
+                    Math.Max(1, Math.Min(500, separate ? reader.ReadInt32() : brushSize)),
+                    Math.Max(0, Math.Min(100, separate ? reader.ReadInt32() : brushHardness)),
+                    Math.Max(1, Math.Min(100, separate ? reader.ReadInt32() : drawingOpacity)) };
+            toolSettingsGroup = -1;
             if (tool >= 0 && tool < selectionTools.Items.Count) selectionTools.SelectedIndex = tool;
+            SwitchToolSettings();
             for (int i = 0; i < shortcutChoices.Length; i++)
             {
                 var shortcut = Array.Find(toolShortcuts, s => s.Key == WorkspaceShortcutKeys[i]);
@@ -14657,6 +14982,147 @@ internal sealed class CanvasSizeDialog : StoneDialog
     }
 }
 
+// Chooses the 255 colors that suit one picture best. Pictures with fewer colors keep them exactly.
+internal sealed class GifColors
+{
+    private sealed class Cell { internal double Count, R, G, B; }
+
+    private sealed class Box
+    {
+        internal System.Collections.Generic.List<Cell> Cells;
+        internal double Count, R, G, B, Spread;
+        internal int Axis;
+
+        internal Box(System.Collections.Generic.List<Cell> cells)
+        {
+            Cells = cells;
+            foreach (Cell cell in cells) { Count += cell.Count; R += cell.R * cell.Count; G += cell.G * cell.Count; B += cell.B * cell.Count; }
+            R /= Count; G /= Count; B /= Count;
+            double r = 0, g = 0, b = 0;
+            foreach (Cell cell in cells)
+            {
+                r += (cell.R - R) * (cell.R - R) * cell.Count;
+                g += (cell.G - G) * (cell.G - G) * cell.Count;
+                b += (cell.B - B) * (cell.B - B) * cell.Count;
+            }
+            Axis = g >= r && g >= b ? 1 : r >= b ? 0 : 2;
+            Spread = cells.Count < 2 ? 0 : Math.Max(g, Math.Max(r, b));
+        }
+
+        internal double Value(Cell cell) { return Axis == 0 ? cell.R : Axis == 1 ? cell.G : cell.B; }
+        internal double Mean { get { return Axis == 0 ? R : Axis == 1 ? G : B; } }
+    }
+
+    internal readonly byte[] Red = new byte[255], Green = new byte[255], Blue = new byte[255];
+    internal readonly int Count;
+    private readonly System.Collections.Generic.Dictionary<int, byte> exact = new System.Collections.Generic.Dictionary<int, byte>();
+    private readonly short[] nearest;
+    private readonly float[] error, next;
+
+    internal GifColors(Bitmap image)
+    {
+        // Six bits per channel find the clusters. Each cell still counts its true average color.
+        var sums = new long[262144][];
+        bool few = true;
+        int previous = 0;
+        for (int y = 0; y < image.Height; y++)
+            foreach (int pixel in SelectionPixels.Read(image, new Rectangle(0, y, image.Width, 1)))
+            {
+                if ((uint)pixel >> 24 < 128) continue;
+                int r = (pixel >> 16) & 255, g = (pixel >> 8) & 255, b = pixel & 255;
+                if (few && (exact.Count == 0 || pixel != previous) && !exact.ContainsKey(pixel & 0xFFFFFF))
+                {
+                    if (exact.Count == 255) few = false;
+                    else
+                    {
+                        Red[exact.Count] = (byte)r; Green[exact.Count] = (byte)g; Blue[exact.Count] = (byte)b;
+                        exact.Add(pixel & 0xFFFFFF, (byte)(exact.Count + 1));
+                    }
+                }
+                previous = pixel;
+                int key = r >> 2 << 12 | g >> 2 << 6 | b >> 2;
+                long[] sum = sums[key] ?? (sums[key] = new long[4]);
+                sum[0]++; sum[1] += r; sum[2] += g; sum[3] += b;
+            }
+        if (few) { Count = exact.Count; return; }
+
+        exact = null;
+        var cells = new System.Collections.Generic.List<Cell>();
+        foreach (long[] sum in sums)
+            if (sum != null) cells.Add(new Cell { Count = sum[0], R = (double)sum[1] / sum[0], G = (double)sum[2] / sum[0], B = (double)sum[3] / sum[0] });
+        var boxes = new System.Collections.Generic.List<Box> { new Box(cells) };
+        while (boxes.Count < 255)
+        {
+            int widest = 0;
+            for (int i = 1; i < boxes.Count; i++) if (boxes[i].Spread > boxes[widest].Spread) widest = i;
+            Box box = boxes[widest];
+            if (box.Spread <= 0) break;
+            var low = box.Cells.FindAll(cell => box.Value(cell) <= box.Mean);
+            var high = box.Cells.FindAll(cell => box.Value(cell) > box.Mean);
+            if (low.Count == 0 || high.Count == 0) { box.Spread = 0; continue; }
+            boxes[widest] = new Box(low);
+            boxes.Add(new Box(high));
+        }
+        Count = boxes.Count;
+        for (int i = 0; i < Count; i++)
+        {
+            Red[i] = (byte)Math.Round(boxes[i].R); Green[i] = (byte)Math.Round(boxes[i].G); Blue[i] = (byte)Math.Round(boxes[i].B);
+        }
+        nearest = new short[262144];
+        error = new float[(image.Width + 2) * 3];
+        next = new float[error.Length];
+    }
+
+    // Rows must come in order, because the rounding error of each pixel carries on to its neighbors.
+    internal byte[] MapRow(int[] pixels, int y)
+    {
+        var row = new byte[pixels.Length];
+        if (exact != null)
+        {
+            for (int x = 0; x < row.Length; x++) if ((uint)pixels[x] >> 24 >= 128) row[x] = exact[pixels[x] & 0xFFFFFF];
+            return row;
+        }
+        int step = y % 2 == 0 ? 1 : -1;
+        for (int x = step > 0 ? 0 : row.Length - 1; x >= 0 && x < row.Length; x += step)
+        {
+            int pixel = pixels[x], at = (x + 1) * 3;
+            if ((uint)pixel >> 24 < 128) continue;
+            float r = Limit(((pixel >> 16) & 255) + error[at]), g = Limit(((pixel >> 8) & 255) + error[at + 1]), b = Limit((pixel & 255) + error[at + 2]);
+            int color = Nearest((int)(r + .5f), (int)(g + .5f), (int)(b + .5f));
+            row[x] = (byte)(color + 1);
+            Spread(at, step, 0, r - Red[color]); Spread(at, step, 1, g - Green[color]); Spread(at, step, 2, b - Blue[color]);
+        }
+        Array.Copy(next, error, error.Length);
+        Array.Clear(next, 0, next.Length);
+        return row;
+    }
+
+    private static float Limit(float value) { return Math.Min(255, Math.Max(0, value)); }
+
+    private void Spread(int at, int step, int channel, float amount)
+    {
+        error[at + step * 3 + channel] += amount * 7 / 16;
+        next[at - step * 3 + channel] += amount * 3 / 16;
+        next[at + channel] += amount * 5 / 16;
+        next[at + step * 3 + channel] += amount / 16;
+    }
+
+    private int Nearest(int r, int g, int b)
+    {
+        int key = r >> 2 << 12 | g >> 2 << 6 | b >> 2;
+        if (nearest[key] != 0) return nearest[key] - 1;
+        r = r & 252 | 2; g = g & 252 | 2; b = b & 252 | 2;
+        int best = 0, distance = int.MaxValue;
+        for (int i = 0; i < Count; i++)
+        {
+            int dr = r - Red[i], dg = g - Green[i], db = b - Blue[i], d = dr * dr + dg * dg + db * db;
+            if (d < distance) { distance = d; best = i; }
+        }
+        nearest[key] = (short)(best + 1);
+        return best;
+    }
+}
+
 internal static class CanvasPixels
 {
     internal static Bitmap Resize(Bitmap source, Size dimension, Point anchor)
@@ -14859,7 +15325,41 @@ internal static class ImageFiles
     internal static Bitmap Decode(Stream stream)
     {
         using (Image image = Image.FromStream(stream, true, true))
-            return Resize(image, image.Width, image.Height);
+        {
+            Bitmap bitmap = Resize(image, image.Width, image.Height);
+            RotateFlipType turn = CameraRotation(image);
+            if (turn != RotateFlipType.RotateNoneFlipNone) bitmap.RotateFlip(turn);
+            return bitmap;
+        }
+    }
+
+    // Cameras store the picture as the sensor saw it and note which way is up.
+    private static RotateFlipType CameraRotation(Image image)
+    {
+        const int orientation = 0x112;
+        if (Array.IndexOf(image.PropertyIdList, orientation) < 0) return RotateFlipType.RotateNoneFlipNone;
+        byte[] value = image.GetPropertyItem(orientation).Value;
+        switch (value == null || value.Length < 2 ? 1 : BitConverter.ToUInt16(value, 0))
+        {
+            case 2: return RotateFlipType.RotateNoneFlipX;
+            case 3: return RotateFlipType.Rotate180FlipNone;
+            case 4: return RotateFlipType.Rotate180FlipX;
+            case 5: return RotateFlipType.Rotate90FlipX;
+            case 6: return RotateFlipType.Rotate90FlipNone;
+            case 7: return RotateFlipType.Rotate270FlipX;
+            case 8: return RotateFlipType.Rotate270FlipNone;
+            default: return RotateFlipType.RotateNoneFlipNone;
+        }
+    }
+
+    // Sindri opens one frame, so saving over an animation or a multi-page file would lose the rest.
+    internal static bool HasSeveralFrames(string path)
+    {
+        int format = Format(path);
+        if (format != 5 && format != 6 || !File.Exists(path)) return false;
+        using (var stream = File.OpenRead(path))
+        using (Image image = Image.FromStream(stream, false, false))
+            return Array.Exists(image.FrameDimensionsList, id => image.GetFrameCount(new FrameDimension(id)) > 1);
     }
 
     internal static Bitmap FromClipboard(IDataObject data)
@@ -15029,48 +15529,20 @@ internal static class ImageFiles
     {
         using (var indexed = new Bitmap(image.Width, image.Height, PixelFormat.Format8bppIndexed))
         {
+            var colors = new GifColors(image);
             ColorPalette palette = indexed.Palette;
             palette.Entries[0] = Color.Transparent;
-            for (int i = 0; i < 216; i++)
-                palette.Entries[i + 1] = Color.FromArgb(i / 36 * 51, i / 6 % 6 * 51, i % 6 * 51);
-            for (int i = 217; i < 256; i++)
-            {
-                int gray = (i - 217) * 255 / 38;
-                palette.Entries[i] = Color.FromArgb(gray, gray, gray);
-            }
+            for (int i = 1; i < 256; i++)
+                palette.Entries[i] = i <= colors.Count ? Color.FromArgb(colors.Red[i - 1], colors.Green[i - 1], colors.Blue[i - 1]) : Color.Black;
             indexed.Palette = palette;
-
-            var bounds = new Rectangle(0, 0, image.Width, image.Height);
-            lock (image)
+            BitmapData target = indexed.LockBits(new Rectangle(Point.Empty, image.Size), ImageLockMode.WriteOnly, PixelFormat.Format8bppIndexed);
+            try
             {
-                BitmapData source = image.LockBits(bounds, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
-                try
-                {
-                    BitmapData target = indexed.LockBits(bounds, ImageLockMode.WriteOnly, PixelFormat.Format8bppIndexed);
-                    try
-                    {
-                        PixelWork.Blocks(bounds.Width, bounds.Height, (start, end) =>
-                        {
-                            var rgba = new int[bounds.Width];
-                            var row = new byte[bounds.Width];
-                            for (int y = start; y < end; y++)
-                            {
-                                Marshal.Copy(IntPtr.Add(source.Scan0, y * source.Stride), rgba, 0, rgba.Length);
-                                for (int x = 0; x < row.Length; x++)
-                                {
-                                    int pixel = rgba[x];
-                                    int r = (pixel >> 16) & 255, g = (pixel >> 8) & 255, b = pixel & 255;
-                                    row[x] = (byte)(((uint)pixel >> 24) < 128 ? 0 : r == g && g == b
-                                        ? 217 + (r * 38 + 127) / 255 : 1 + (r + 25) / 51 * 36 + (g + 25) / 51 * 6 + (b + 25) / 51);
-                                }
-                                Marshal.Copy(row, 0, IntPtr.Add(target.Scan0, y * target.Stride), row.Length);
-                            }
-                        });
-                    }
-                    finally { indexed.UnlockBits(target); }
-                }
-                finally { image.UnlockBits(source); }
+                for (int y = 0; y < image.Height; y++)
+                    Marshal.Copy(colors.MapRow(SelectionPixels.Read(image, new Rectangle(0, y, image.Width, 1)), y), 0,
+                        IntPtr.Add(target.Scan0, y * target.Stride), image.Width);
             }
+            finally { indexed.UnlockBits(target); }
             indexed.Save(path, ImageFormat.Gif);
         }
     }
@@ -16061,7 +16533,7 @@ internal static class DisplayScalePreference
 internal sealed class CenteredUpdateMenuStrip : MenuStrip
 {
     private ToolStripItem update, previous;
-    private readonly ToolStripLabel counter = new ToolStripLabel("#7") {
+    private readonly ToolStripLabel counter = new ToolStripLabel("#8") {
         Name = "UpdateNumber", ToolTipText = "Installed update", AccessibleName = "Installed update number"
     };
 
@@ -16688,7 +17160,7 @@ internal sealed class DiscardChangesDialog : StoneDialog
 
 internal sealed class SindriNotice : StoneDialog
 {
-    private SindriNotice(string title, string message)
+    private SindriNotice(string title, string message, string action = null)
     {
         Text = title;
         StartPosition = FormStartPosition.CenterParent;
@@ -16698,12 +17170,33 @@ internal sealed class SindriNotice : StoneDialog
         AutoSizeMode = AutoSizeMode.GrowAndShrink;
         var panel = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, Padding = new Padding(12), ColumnCount = 1 };
         panel.Controls.Add(new Label { Text = message, AutoSize = true, MaximumSize = new Size(420, 0) });
-        var ok = EditorTheme.Button("OK", true);
+        var ok = EditorTheme.Button(action ?? "OK", action == null);
         ok.Anchor = AnchorStyles.Right;
         ok.DialogResult = DialogResult.OK;
-        panel.Controls.Add(ok);
+        if (action == null)
+        {
+            panel.Controls.Add(ok);
+            AcceptButton = CancelButton = ok;
+        }
+        else
+        {
+            var cancel = EditorTheme.Button("Cancel", true);
+            cancel.DialogResult = DialogResult.Cancel;
+            var buttons = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = false,
+                Anchor = AnchorStyles.Right, Margin = Padding.Empty };
+            buttons.Controls.Add(ok);
+            buttons.Controls.Add(cancel);
+            panel.Controls.Add(buttons);
+            AcceptButton = CancelButton = cancel;
+            Shown += delegate { cancel.Focus(); };
+        }
         Controls.Add(panel);
-        AcceptButton = CancelButton = ok;
+    }
+
+    // Cancel is the default, so a stray Enter deletes nothing.
+    internal static bool Ask(IWin32Window owner, string title, string message, string action)
+    {
+        using (var dialog = new SindriNotice(title, message, action)) return dialog.ShowDialog(owner) == DialogResult.OK;
     }
 
     internal static void ShowMessage(IWin32Window owner, string title, string message)
