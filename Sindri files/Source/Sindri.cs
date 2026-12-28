@@ -514,6 +514,8 @@ internal sealed partial class SindriWindow : EditorScaledForm, IMessageFilter
             "Alt   —   Subtract from a pixel selection",
             "Shift+Alt   —   Intersect with a pixel selection",
             "Shift+drag   —   Box-select slices in Slice Select mode",
+            "Shift+drag   —   Erase a straight line with the Eraser",
+            "Shift+click   —   Erase a straight line from where the Eraser last stopped",
             "Alt+click   —   Resample with Clone Stamp or Healing Brush",
             "Alt+mouse wheel   —   Change brush or tool size",
             "Enter   —   Apply a tool setting and return to the canvas",
@@ -2270,6 +2272,7 @@ internal sealed partial class SindriWindow
             case CanvasTool.CloneStamp:
             case CanvasTool.HealingBrush:
                 return retouchSource.HasValue ? "Paint to retouch. Alt-click to sample again." : "Click to sample, then paint.";
+            case CanvasTool.Eraser: return brushSize + " px, " + drawingOpacity + "% opacity. Hold Shift for a straight line";
             case CanvasTool.SpotHealingBrush: return "Paint over a blemish to heal it from nearby pixels";
             case CanvasTool.Smudge:
             case CanvasTool.Dodge:
@@ -2302,6 +2305,39 @@ internal sealed partial class SindriWindow
     private void DrawingDown(PointF imagePoint, Point pixel)
     {
         BeginDrawing(imagePoint, pixel, ModifierKeys);
+    }
+
+    // Shift keeps the Eraser on a straight line. A line stays a line until release, so letting go of Shift first is harmless.
+    private PointF? eraseLineStart;
+    private bool eraseLineDragged;
+
+    private PointF UpdateEraseLine(PointF pointer)
+    {
+        PointF from = eraseLineStart.Value, to = from;
+        eraseLineDragged |= Math.Max(Math.Abs(pointer.X - from.X), Math.Abs(pointer.Y - from.Y)) * preview.Zoom > 3;
+        if (eraseLineDragged) to = EraseLineEnd(from, pointer);
+        // A click without a drag continues from the end of the previous stroke.
+        else if (currentDocument.EraseEnd.HasValue && currentDocument.EraseEndCanvas == Image.Size)
+            from = currentDocument.EraseEnd.Value;
+        preview.ExtendEraseLine(from, to);
+        return to;
+    }
+
+    private PointF EraseLineEnd(PointF start, PointF end)
+    {
+        // Within two degrees of level or upright, the line becomes exactly that.
+        const float nearly = .035f;
+        if (Math.Abs(end.Y - start.Y) < Math.Abs(end.X - start.X) * nearly) end.Y = start.Y;
+        else if (Math.Abs(end.X - start.X) < Math.Abs(end.Y - start.Y) * nearly) end.X = start.X;
+        // Outside the canvas, stop along the line so that its direction stays the same.
+        float part = Math.Min(PartInside(start.X, end.X, Image.Width + brushSize), PartInside(start.Y, end.Y, Image.Height + brushSize));
+        return new PointF(start.X + (end.X - start.X) * part, start.Y + (end.Y - start.Y) * part);
+    }
+
+    private float PartInside(float start, float end, int limit)
+    {
+        if (end > limit) return (limit - start) / (end - start);
+        return end < -brushSize ? (-brushSize - start) / (end - start) : 1;
     }
 
     private void BeginDrawing(PointF imagePoint, Point pixel, Keys modifiers)
@@ -2345,6 +2381,11 @@ internal sealed partial class SindriWindow
                 preview.EraseStroke = new EraseStroke(Image, selection, brushSize, brushHardness,
                     drawingOpacity, NeedsProject() ? layers : null, activeLayer, editingMask, eraserMode);
                 preview.ExtendErase(imagePoint, imagePoint);
+                if ((modifiers & Keys.Shift) != 0)
+                {
+                    eraseLineStart = imagePoint;
+                    UpdateEraseLine(imagePoint);
+                }
                 return;
             }
             if (IsPaintTool)
@@ -2383,6 +2424,11 @@ internal sealed partial class SindriWindow
 
     private void DrawingMove(Point client)
     {
+        ContinueDrawing(client, ModifierKeys);
+    }
+
+    private void ContinueDrawing(Point client, Keys modifiers)
+    {
         if (!drawingDrag && drawingPoints.Count == 0) return;
         if (TryResizeBrush(client)) return;
         if (samplingColor)
@@ -2396,6 +2442,17 @@ internal sealed partial class SindriWindow
         if (StrokeToolSelected)
         {
             PointF previous = drawingPoints[drawingPoints.Count - 1];
+            if (preview.EraseStroke != null && !eraseLineStart.HasValue && (modifiers & Keys.Shift) != 0)
+            {
+                // Shift was pressed during the stroke, so the line starts here.
+                eraseLineStart = previous;
+                eraseLineDragged = true;
+            }
+            if (eraseLineStart.HasValue)
+            {
+                UpdateEraseLine(preview.ImagePoint(client));
+                return;
+            }
             if (IsPaintTool) CapturePaintSample(point);
             if (AddDrawingPoint(point))
             {
@@ -2448,7 +2505,10 @@ internal sealed partial class SindriWindow
                 if (preview.EraseStroke != null)
                 {
                     PointF previous = drawingPoints[drawingPoints.Count - 1];
-                    if (AddDrawingPoint(end)) preview.ExtendErase(previous, end);
+                    if (eraseLineStart.HasValue) end = UpdateEraseLine(preview.ImagePoint(client));
+                    else if (AddDrawingPoint(end)) preview.ExtendErase(previous, end);
+                    currentDocument.EraseEnd = end;
+                    currentDocument.EraseEndCanvas = Image.Size;
                     FinishEdit(preview.EraseStroke.Commit(layerComposite), "Eraser", true);
                     return;
                 }
@@ -2814,6 +2874,8 @@ internal sealed partial class SindriWindow
     private void CancelDrawingGesture()
     {
         preview.ClearEraseStroke();
+        eraseLineStart = null;
+        eraseLineDragged = false;
         resizingBrush = false;
         samplingColor = false;
         bool hadCapture = drawingDrag;
@@ -3385,6 +3447,12 @@ internal sealed class EraseStroke : IDisposable
     private readonly Dictionary<Point, Tile> tiles = new Dictionary<Point, Tile>();
     private readonly HashSet<Tile> pending = new HashSet<Tile>();
 
+    // A straight line follows the pointer until release. This is the coverage below it, which returns when the line moves.
+    private readonly Dictionary<Tile, byte[]> belowLine = new Dictionary<Tile, byte[]>();
+    private PointF lineFrom, lineTo;
+    private Rectangle lineArea;
+    private bool lineMoved, stampingLine;
+
     private sealed class Tile
     {
         internal Rectangle Area;
@@ -3401,6 +3469,35 @@ internal sealed class EraseStroke : IDisposable
         this.image = image; canvas = image.Size; this.selection = selection;
         this.size = size; this.hardness = hardness; this.opacity = opacity;
         this.layers = layers; this.active = active; this.mask = mask;
+    }
+
+    // The line is stamped once before the next display, however often the pointer moved.
+    internal Rectangle ExtendLine(PointF from, PointF to)
+    {
+        Rectangle old = lineArea;
+        lineFrom = from; lineTo = to; lineMoved = true;
+        lineArea = DrawingPixels.StrokeBounds(image, selection, new[] { from, to }, (size + 1) / 2 + 1);
+        if (lineArea.Width <= 0 || lineArea.Height <= 0) lineArea = Rectangle.Empty;
+        return old.IsEmpty ? lineArea : lineArea.IsEmpty ? old : Rectangle.Union(old, lineArea);
+    }
+
+    private void StampLine()
+    {
+        if (!lineMoved) return;
+        lineMoved = false;
+        foreach (KeyValuePair<Tile, byte[]> below in belowLine)
+        {
+            Tile tile = below.Key;
+            tile.Coverage = below.Value;
+            tile.Pixels = null;
+            if (tile.Preview != null) tile.Preview.Dispose();
+            tile.Preview = null;
+            pending.Add(tile);
+        }
+        belowLine.Clear();
+        stampingLine = true;
+        try { Extend(lineFrom, lineTo); }
+        finally { stampingLine = false; }
     }
 
     internal Rectangle Extend(PointF from, PointF to)
@@ -3425,6 +3522,7 @@ internal sealed class EraseStroke : IDisposable
                     tile = new Tile { Area = area, Coverage = new byte[area.Width * area.Height] };
                     tiles.Add(key, tile);
                 }
+                if (stampingLine && !belowLine.ContainsKey(tile)) belowLine.Add(tile, (byte[])tile.Coverage.Clone());
                 Rectangle changed = DrawingPixels.Stamp(tile.Coverage, tile.Area, cx, cy, size, hardness, mode);
                 if (changed.IsEmpty) continue;
                 tile.Dirty = tile.Dirty.IsEmpty ? changed : Rectangle.Union(tile.Dirty, changed);
@@ -3438,6 +3536,7 @@ internal sealed class EraseStroke : IDisposable
     // then update each affected tile once before display or mouse-up.
     private void Flush()
     {
+        StampLine();
         if (pending.Count == 0) return;
         // Blend independent tiles in parallel, keeping GDI+ and layer access on
         // the owning thread. The live layer stays untouched until mouse-up.
@@ -11463,6 +11562,9 @@ internal sealed class DocumentHistory : IDisposable
 
 internal sealed class EditingDocument : IDisposable
 {
+    // Where the Eraser last stopped, for Shift+click.
+    internal PointF? EraseEnd;
+    internal Size EraseEndCanvas;
     internal System.Collections.Generic.List<EditorLayer> Layers = new System.Collections.Generic.List<EditorLayer>();
     internal DocumentHistory History = new DocumentHistory();
     internal string RecoveryId = Guid.NewGuid().ToString("N");
@@ -13734,6 +13836,12 @@ internal sealed partial class CanvasView
         if (!area.IsEmpty) InvalidateOverlay(area);
     }
 
+    internal void ExtendEraseLine(PointF from, PointF to)
+    {
+        Rectangle area = EraseStroke.ExtendLine(from, to);
+        if (!area.IsEmpty) InvalidateOverlay(area);
+    }
+
     internal void ClearEraseStroke()
     {
         if (EraseStroke == null) return;
@@ -15812,7 +15920,7 @@ internal static class DisplayScalePreference
 internal sealed class CenteredUpdateMenuStrip : MenuStrip
 {
     private ToolStripItem update, previous;
-    private readonly ToolStripLabel counter = new ToolStripLabel("#4") {
+    private readonly ToolStripLabel counter = new ToolStripLabel("#5") {
         Name = "UpdateNumber", ToolTipText = "Installed update", AccessibleName = "Installed update number"
     };
 
