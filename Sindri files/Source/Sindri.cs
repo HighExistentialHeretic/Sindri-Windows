@@ -17412,7 +17412,7 @@ internal static class DisplayScalePreference
 internal sealed class CenteredUpdateMenuStrip : MenuStrip
 {
     private ToolStripItem update, previous;
-    private readonly ToolStripLabel counter = new ToolStripLabel("#13") {
+    private readonly ToolStripLabel counter = new ToolStripLabel("#14") {
         Name = "UpdateNumber", ToolTipText = "Installed update", AccessibleName = "Installed update number"
     };
 
@@ -17896,8 +17896,8 @@ internal sealed class InterfaceTheme
             Color.FromArgb(238, 247, 255), Color.FromArgb(155, 184, 212),
             Color.FromArgb(183, 226, 255), Color.FromArgb(139, 208, 255), Color.FromArgb(0, 100, 198)),
         new InterfaceTheme("christmas", "Christmas", "Stone.png",
-            Color.FromArgb(24, 23, 24), Color.FromArgb(56, 7, 10),
-            Color.FromArgb(22, 21, 21), Color.FromArgb(18, 17, 18),
+            Color.FromArgb(104, 12, 18), Color.FromArgb(66, 8, 12),
+            Color.FromArgb(86, 10, 15), Color.FromArgb(54, 6, 10),
             Color.FromArgb(92, 62, 24), Color.FromArgb(124, 84, 26), Color.FromArgb(246, 194, 92))
     };
 }
@@ -18339,10 +18339,11 @@ internal static class EditorTheme
             {
                 if (source == null) return;
                 dimensions = source.Size;
+                // Gray stone veins would dull the red, so the Christmas theme keeps them faint.
                 Add(source, Surface, Current.Festive ? .2f : .52f);
-                Add(source, Edge, .43f);
-                Add(source, Input, .33f);
-                Add(source, Canvas, .24f);
+                Add(source, Edge, Current.Festive ? .2f : .43f);
+                Add(source, Input, Current.Festive ? .2f : .33f);
+                Add(source, Canvas, Current.Festive ? .2f : .24f);
                 Add(source, Selected, .25f);
                 Add(source, Hover, .32f);
             }
