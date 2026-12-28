@@ -16,7 +16,7 @@ echo Compiling Sindri...
 set "output=Sindri-%RANDOM%-%RANDOM%.exe"
 "%compiler%" /nologo /target:winexe /optimize+ /define:PORTABLE /codepage:65001 /win32icon:Sindri.ico /out:"%output%" ^
  /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /reference:System.IO.Compression.dll /reference:System.IO.Compression.FileSystem.dll ^
- /resource:Source\Stone.png,Sindri.Stone.png /resource:"Source\Tool Icons.png",Sindri.ToolIcons.png /resource:"Source\Color Swap.png",Sindri.ColorSwap.png ^
+ /resource:Source\Stone.png,Sindri.Stone.png /resource:"Source\Tool Icons.png",Sindri.ToolIcons.png /resource:"Source\Color Swap.png",Sindri.ColorSwap.png /resource:Source\Christmas.png,Sindri.Christmas.png ^
  Source\Sindri.cs Source\WindowsRelease.cs Source\BuildNumber.cs
 if errorlevel 1 goto failed
 move /y "%output%" "Sindri.exe" >nul

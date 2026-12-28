@@ -34,8 +34,47 @@ internal static class PixelWork
         var options = Options(width, height, token, pixelsPerWorker);
         int blocks = Math.Min(height, options.MaxDegreeOfParallelism);
         if (blocks <= 1) { process(0, height); return; }
-        Parallel.For(0, blocks, options, i =>
+        For(0, blocks, options, i =>
             process((int)((long)i * height / blocks), (int)((long)(i + 1) * height / blocks)));
+    }
+
+    internal static void For(int from, int to, Action<int> body) { Undisturbed(() => Parallel.For(from, to, body)); }
+
+    internal static void For(int from, int to, ParallelOptions options, Action<int> body)
+    {
+        Undisturbed(() => Parallel.For(from, to, options, body));
+    }
+
+    internal static void For<T>(int from, int to, ParallelOptions options, Func<T> start,
+        Func<int, ParallelLoopState, T, T> body, Action<T> end)
+    {
+        Undisturbed(() => Parallel.For(from, to, options, start, body, end));
+    }
+
+    internal static void ForEach<T>(IEnumerable<T> items, Action<T> body) { Undisturbed(() => Parallel.ForEach(items, body)); }
+
+    // While the window's own thread waits for the other processors, .NET lets Windows repaint the window.
+    // That repaint would reach for pictures that are locked at that very moment.
+    internal static void Undisturbed(Action work)
+    {
+        if (System.Threading.Thread.CurrentThread.GetApartmentState() != System.Threading.ApartmentState.STA) { work(); return; }
+        var before = System.Threading.SynchronizationContext.Current;
+        System.Threading.SynchronizationContext.SetSynchronizationContext(new QuietWait());
+        try { work(); }
+        finally { System.Threading.SynchronizationContext.SetSynchronizationContext(before); }
+    }
+
+    private sealed class QuietWait : System.Threading.SynchronizationContext
+    {
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern int WaitForMultipleObjectsEx(int count, IntPtr[] handles, bool all, int milliseconds, bool alertable);
+
+        internal QuietWait() { SetWaitNotificationRequired(); }
+
+        public override int Wait(IntPtr[] handles, bool all, int milliseconds)
+        {
+            return WaitForMultipleObjectsEx(handles.Length, handles, all, milliseconds, false);
+        }
     }
 }
 
@@ -395,6 +434,8 @@ internal sealed partial class SindriWindow : EditorScaledForm, IMessageFilter
     private Panel CreateEditorBody(Panel workspace)
     {
         var viewport = new BufferedPanel { Dock = DockStyle.Fill, AutoScroll = true };
+        viewport.HandleCreated += delegate { EditorTheme.StyleScrollbars(viewport); };
+        layerTree.HandleCreated += delegate { EditorTheme.StyleScrollbars(layerTree); };
         var body = new Panel();
         Control inspector = CreateLayersPanel(), options = CreateToolOptions(), rail = CreateToolRail();
         body.Controls.Add(workspace);
@@ -409,10 +450,14 @@ internal sealed partial class SindriWindow : EditorScaledForm, IMessageFilter
         {
             if (live != null) return;
             int required = inspector.Width + options.Width + rail.Width + EditorUiLayout.Pixels(viewport, 220);
-            bool scroll = required > viewport.ClientSize.Width;
-            Size size = new Size(Math.Max(required, viewport.ClientSize.Width),
-                Math.Max(1, viewport.ClientSize.Height - (scroll ? SystemInformation.HorizontalScrollBarHeight : 0)));
+            bool scroll = required > viewport.Width;
+            Size size = new Size(Math.Max(required, viewport.Width),
+                Math.Max(1, viewport.Height - (scroll ? SystemInformation.HorizontalScrollBarHeight : 0)));
+            // Scrollbars that are no longer needed keep each other on screen, so start over without them.
+            bool stuck = viewport.AutoScroll && (viewport.VerticalScroll.Visible || viewport.HorizontalScroll.Visible && !scroll);
+            if (stuck) viewport.AutoScroll = false;
             if (body.Size != size) body.Size = size;
+            if (stuck) viewport.AutoScroll = true;
         };
         // A frozen body must not trigger scrollbars when the window shrinks.
         bool suspendScroll = false;
@@ -6141,7 +6186,7 @@ internal static class RasterTransform
         var pixels = new int[checked(output.Width * output.Height)];
         double[] a = forward.Inverse().V;
         var parallel = PixelWork.Options(output.Width, output.Height, cancellation);
-        System.Threading.Tasks.Parallel.For(0, output.Height, parallel, y =>
+        PixelWork.For(0, output.Height, parallel, y =>
         {
             double py = output.Y + y + .5;
             for (int x = 0; x < output.Width; x++)
@@ -6799,7 +6844,7 @@ internal static class ColorAdjustments
         double[] n = settings.Numbers;
         int changed = 0;
         var options = PixelWork.Options(area.Width, area.Height, cancellation);
-        System.Threading.Tasks.Parallel.For(0, area.Height, options, y =>
+        PixelWork.For(0, area.Height, options, y =>
         {
             bool rowChanged = false;
             int start = y * area.Width, mask = selection == null ? 0 : (area.Top + y) * selection.Width + area.Left;
@@ -7261,7 +7306,7 @@ internal static class RasterFilters
             int tiles = (target.Height + rows - 1) / rows;
             var blurOptions = PixelWork.Options(target.Width, target.Height, cancellation, 4096,
                 (long)(rows + 2 * radius) * target.Width * 4 * sizeof(float));
-            System.Threading.Tasks.Parallel.For(0, tiles, blurOptions, tile =>
+            PixelWork.For(0, tiles, blurOptions, tile =>
             {
                 int first = target.Top + tile * rows, last = Math.Min(target.Bottom, first + rows);
                 int start = first - radius, end = last + radius;
@@ -7330,7 +7375,7 @@ internal static class RasterFilters
                 double offset = n * distance / (2 * radius);
                 offsets[n + radius] = new PointF((float)(Math.Cos(angle) * offset), (float)(Math.Sin(angle) * offset));
             }
-            System.Threading.Tasks.Parallel.For(target.Top, target.Bottom, parallel, y =>
+            PixelWork.For(target.Top, target.Bottom, parallel, y =>
             {
                 for (int x = target.Left; x < target.Right; x++)
                 {
@@ -7365,7 +7410,7 @@ internal static class RasterFilters
                 for (int x = -radius; x <= radius; x++)
                     spatial[(y + radius) * width + x + radius] = (float)Math.Exp(-(x * x + y * y) / scale);
 
-            System.Threading.Tasks.Parallel.For(target.Top, target.Bottom, parallel, y =>
+            PixelWork.For(target.Top, target.Bottom, parallel, y =>
             {
                 for (int x = target.Left; x < target.Right; x++)
                 {
@@ -7395,7 +7440,7 @@ internal static class RasterFilters
         {
             int left = target.Left / size, right = (target.Right - 1) / size;
             int top = target.Top / size, bottom = (target.Bottom - 1) / size;
-            System.Threading.Tasks.Parallel.For(top, bottom + 1, parallel, row =>
+            PixelWork.For(top, bottom + 1, parallel, row =>
             {
                 for (int col = left; col <= right; col++)
                 {
@@ -9697,7 +9742,7 @@ internal static class LayerCompositor
         double[] blends = BlendLookup[(int)mode].Value;
         int width = size.Width;
         var options = PixelWork.Options(width, size.Height, cancellation);
-        System.Threading.Tasks.Parallel.For(0, size.Height, options,
+        PixelWork.For(0, size.Height, options,
             () => new[] { new int[width], new int[width], stencil == null ? null : new int[width] },
             (y, loop, rows) =>
             {
@@ -9805,7 +9850,7 @@ internal sealed class LayerProject : IDisposable
             foreach (Bitmap bitmap in new[] { layer.Mask, layer.OverflowMask, layer.Raster, layer.OverflowRaster })
                 if (bitmap != null && !pictures.Contains(bitmap)) pictures.Add(bitmap);
         var packed = new System.Collections.Concurrent.ConcurrentDictionary<Bitmap, byte[]>();
-        System.Threading.Tasks.Parallel.ForEach(pictures, bitmap =>
+        PixelWork.ForEach(pictures, bitmap =>
         {
             using (var buffer = new MemoryStream())
             using (var writer = new BinaryWriter(buffer))
@@ -10507,7 +10552,7 @@ internal sealed class ColorSwapButton : Button
 {
     private readonly Bitmap artwork = LoadArtwork();
     private Bitmap largeArtwork;
-    private bool glassArtwork;
+    private InterfaceTheme artworkTheme;
     private bool hovered;
 
     internal ColorSwapButton()
@@ -10528,13 +10573,13 @@ internal sealed class ColorSwapButton : Button
         EditorTheme.PaintInheritedSurface(this, graphics, e.ClipRectangle);
         graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
         Bitmap icon = artwork;
-        if (EditorTheme.Current.Glass || Width > artwork.Width || Height > artwork.Height)
+        if (EditorTheme.Current.Glass || EditorTheme.Current.Festive || Width > artwork.Width || Height > artwork.Height)
         {
             int size = Math.Max(72, Math.Max(Width, Height));
-            if (largeArtwork == null || largeArtwork.Width != size || glassArtwork != EditorTheme.Current.Glass)
+            if (largeArtwork == null || largeArtwork.Width != size || artworkTheme != EditorTheme.Current)
             {
                 if (largeArtwork != null) largeArtwork.Dispose();
-                glassArtwork = EditorTheme.Current.Glass;
+                artworkTheme = EditorTheme.Current;
                 largeArtwork = CreateArtwork(size);
             }
             icon = largeArtwork;
@@ -10590,8 +10635,9 @@ internal sealed class ColorSwapButton : Button
             path.AddBezier(52, 36, 52, 49, 37, 54, 23, 50);
             path.AddLines(new[] { new Point(31, 57), new Point(23, 50), new Point(31, 43) });
             graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            using (var glow = new Pen(Color.FromArgb(110, 75, 156, 214), 9) { LineJoin = LineJoin.Round, StartCap = LineCap.Round, EndCap = LineCap.Round })
-            using (var stroke = new Pen(EditorTheme.Current.Glass ? EditorTheme.Current.DefaultInk : Color.FromArgb(205, 239, 255), 3.8f) { LineJoin = LineJoin.Round, StartCap = LineCap.Round, EndCap = LineCap.Round })
+            bool festive = EditorTheme.Current.Festive;
+            using (var glow = new Pen(festive ? Color.FromArgb(90, 214, 140, 40) : Color.FromArgb(110, 75, 156, 214), 9) { LineJoin = LineJoin.Round, StartCap = LineCap.Round, EndCap = LineCap.Round })
+            using (var stroke = new Pen(EditorTheme.Current.Glass || festive ? EditorTheme.Current.DefaultInk : Color.FromArgb(205, 239, 255), 3.8f) { LineJoin = LineJoin.Round, StartCap = LineCap.Round, EndCap = LineCap.Round })
             {
                 graphics.DrawPath(glow, path);
                 graphics.DrawPath(stroke, path);
@@ -16435,6 +16481,12 @@ internal sealed partial class SindriWindow
 
         toolRail.Height = ((toolRail.Items.Count + layout.ColumnCount - 1) / layout.ColumnCount) * 39 + toolRail.Padding.Vertical + 5;
         EditorTheme.ApplySurface(rail, EditorTheme.Edge);
+        rail.Paint += delegate(object sender, PaintEventArgs e)
+        {
+            if (!EditorTheme.Current.Festive) return;
+            EditorTheme.PaintSurface(rail, e.Graphics, e.ClipRectangle, EditorTheme.Surface);
+            ChristmasArt.Paint(rail, e.Graphics, e.ClipRectangle);
+        };
         rail.Controls.Add(toolRail);
         return rail;
     }
@@ -16549,6 +16601,7 @@ internal sealed partial class SindriWindow
             ForeColor = EditorTheme.Muted };
         toolOptionList.Controls.Add(toolOptionHint);
         EditorTheme.StyleContainers(toolOptionList);
+        toolOptionList.Layout += delegate { MoveChristmasCorner(); };
         return panel;
     }
 
@@ -17292,7 +17345,7 @@ internal sealed partial class SindriWindow
             e.SuppressKeyPress = true;
         };
         row.Controls.Add(layerBlend);
-        row.Controls.Add(new Label { Text = "Opacity %", AutoSize = true, Margin = new Padding(6, 6, 0, 0) });
+        row.Controls.Add(new QuietLabel { Text = "Opacity %", AutoSize = true, Margin = new Padding(6, 6, 0, 0) });
         row.Controls.Add(layerOpacity);
         layerAppearance = row;
         return row;
@@ -17353,7 +17406,7 @@ internal static class DisplayScalePreference
 internal sealed class CenteredUpdateMenuStrip : MenuStrip
 {
     private ToolStripItem update, previous;
-    private readonly ToolStripLabel counter = new ToolStripLabel("#9") {
+    private readonly ToolStripLabel counter = new ToolStripLabel("#12") {
         Name = "UpdateNumber", ToolTipText = "Installed update", AccessibleName = "Installed update number"
     };
 
@@ -17369,6 +17422,17 @@ internal sealed class CenteredUpdateMenuStrip : MenuStrip
         update = button;
         Items.Add(button);
         Items.Add(counter);
+    }
+
+    internal bool IsUpdate(ToolStripItem item) { return item == update; }
+    internal Rectangle UpdateArea { get { return update == null ? Rectangle.Empty : Rectangle.Union(update.Bounds, counter.Bounds); } }
+    private int GarlandRoom
+    {
+        get
+        {
+            if (!EditorTheme.Current.Festive || previous == null) return 0;
+            return EditorUiLayout.Pixels(this, ((FlowLayoutSettings)LayoutSettings).GetFlowBreak(previous) ? 10 : 30);
+        }
     }
 
     private bool NeedsUpdateRow(int width)
@@ -17393,7 +17457,9 @@ internal sealed class CenteredUpdateMenuStrip : MenuStrip
     {
         int width = proposedSize.Width > 0 && proposedSize.Width < int.MaxValue ? proposedSize.Width : ClientSize.Width;
         SetUpdateRow(width);
-        return base.GetPreferredSize(proposedSize);
+        Size size = base.GetPreferredSize(proposedSize);
+        size.Height += GarlandRoom;
+        return size;
     }
 
     protected override void OnLayout(LayoutEventArgs e)
@@ -17401,6 +17467,9 @@ internal sealed class CenteredUpdateMenuStrip : MenuStrip
         SetUpdateRow(ClientSize.Width);
         base.OnLayout(e);
         if (update == null || counter.Owner != this || update.Owner != this) return;
+        int drop = GarlandRoom * 3 / 5;
+        if (drop != 0)
+            foreach (ToolStripItem item in Items) SetItemLocation(item, new Point(item.Bounds.X, item.Bounds.Y + drop));
         SetItemLocation(update, new Point((ClientSize.Width - update.Width) / 2, update.Bounds.Y));
         SetItemLocation(counter, new Point(update.Bounds.Right + EditorUiLayout.Pixels(this, 6),
             update.Bounds.Top + (update.Height - counter.Height) / 2));
@@ -17789,7 +17858,11 @@ internal sealed class InterfaceTheme
     internal readonly string Id, Name, Texture;
     internal readonly Color Canvas, Surface, Input, Edge, Hover, Selected, Accent;
     internal bool Glass { get { return Texture == null; } }
-    internal Color DefaultInk { get { return Glass ? Color.FromArgb(20, 47, 80) : EditorTheme.BlueInk; } }
+    internal bool Festive { get { return Id == "christmas"; } }
+    internal Color DefaultInk
+    {
+        get { return Glass ? Color.FromArgb(20, 47, 80) : Festive ? Color.FromArgb(252, 230, 188) : EditorTheme.BlueInk; }
+    }
     internal Color Neutral { get { return Glass ? Color.FromArgb(43, 53, 65) : EditorTheme.NeutralInk; } }
 
     private InterfaceTheme(string id, string name, string texture, Color canvas, Color surface,
@@ -17815,7 +17888,11 @@ internal sealed class InterfaceTheme
         new InterfaceTheme("frosted-glass", "Frosted Glass", null,
             Color.FromArgb(176, 202, 228), Color.FromArgb(218, 234, 249),
             Color.FromArgb(238, 247, 255), Color.FromArgb(155, 184, 212),
-            Color.FromArgb(183, 226, 255), Color.FromArgb(139, 208, 255), Color.FromArgb(0, 100, 198))
+            Color.FromArgb(183, 226, 255), Color.FromArgb(139, 208, 255), Color.FromArgb(0, 100, 198)),
+        new InterfaceTheme("christmas", "Christmas", "Stone.png",
+            Color.FromArgb(24, 23, 24), Color.FromArgb(56, 7, 10),
+            Color.FromArgb(22, 21, 21), Color.FromArgb(18, 17, 18),
+            Color.FromArgb(92, 62, 24), Color.FromArgb(124, 84, 26), Color.FromArgb(246, 194, 92))
     };
 }
 
@@ -18089,6 +18166,7 @@ internal static class EditorTheme
         if (surfaces.TryGetValue(control, out style)) style.Tone = ReplaceTone(style.Tone, old);
         Color next = ReplaceTone(control.BackColor, old);
         if (control is NumericUpDown) next = Current.Glass ? Input : Canvas;
+        else if (control is StoneTreeView) next = LayerRow;
         if (next != control.BackColor) control.BackColor = next;
         var tree = control as StoneTreeView;
         if (tree != null) tree.UpdateCheckmarkSize();
@@ -18100,6 +18178,9 @@ internal static class EditorTheme
         }
         var choice = control as StoneChoiceBox;
         if (choice != null) choice.RefreshScrollTheme();
+        else if (control is Panel || control is StoneTreeView) StyleScrollbars(control);
+        // The Christmas menu bar is taller to make room for the garland.
+        if (control is CenteredUpdateMenuStrip) control.PerformLayout();
         foreach (Control child in control.Controls) RefreshSurfaces(child, old);
     }
     internal static readonly Color BlueInk = Color.FromArgb(176, 218, 250);
@@ -18140,7 +18221,19 @@ internal static class EditorTheme
     }
     internal static readonly ToolStripRenderer Renderer = new DarkRenderer();
 
-    private static readonly Lazy<StoneSurfaces> stone = new Lazy<StoneSurfaces>(() => new StoneSurfaces());
+    internal static Color LayerRow { get { return Current.Festive ? Surface : Input; } }
+
+    private static readonly System.Collections.Generic.Dictionary<InterfaceTheme, StoneSurfaces> stones =
+        new System.Collections.Generic.Dictionary<InterfaceTheme, StoneSurfaces>();
+    private static StoneSurfaces Stone
+    {
+        get
+        {
+            StoneSurfaces stone;
+            if (!stones.TryGetValue(Current, out stone)) stones.Add(Current, stone = new StoneSurfaces());
+            return stone;
+        }
+    }
 
     private static readonly Lazy<TextureBrush> nativeStoneGrain = new Lazy<TextureBrush>(() =>
     {
@@ -18211,6 +18304,24 @@ internal static class EditorTheme
         finally { graphics.CompositingMode = mode; }
     }
 
+    internal static Bitmap ReadArtwork(string name)
+    {
+        try
+        {
+            using (Stream embedded = typeof(EditorTheme).Assembly.GetManifestResourceStream("Sindri." + name))
+                if (embedded != null)
+                    using (var decoded = new Bitmap(embedded)) return new Bitmap(decoded);
+            string root = Environment.CurrentDirectory;
+            string file = Path.Combine(root, ".sindri-checkout", name);
+            if (!File.Exists(file)) file = Path.Combine(root, name);
+            if (File.Exists(file))
+                using (var decoded = new Bitmap(file)) return new Bitmap(decoded);
+        }
+        catch (IOException) { }
+        catch (ArgumentException) { }
+        return null;
+    }
+
     private sealed class StoneSurfaces
     {
         private readonly System.Collections.Generic.Dictionary<Color, TextureBrush> brushes =
@@ -18218,35 +18329,17 @@ internal static class EditorTheme
         private Size dimensions;
         internal StoneSurfaces()
         {
-            using (Bitmap source = ReadStone())
+            using (Bitmap source = ReadArtwork(Current.Texture))
             {
                 if (source == null) return;
                 dimensions = source.Size;
-                Add(source, Surface, .52f);
+                Add(source, Surface, Current.Festive ? .2f : .52f);
                 Add(source, Edge, .43f);
                 Add(source, Input, .33f);
                 Add(source, Canvas, .24f);
                 Add(source, Selected, .25f);
                 Add(source, Hover, .32f);
             }
-        }
-
-        private static Bitmap ReadStone()
-        {
-            try
-            {
-                using (Stream embedded = typeof(EditorTheme).Assembly.GetManifestResourceStream("Sindri." + Current.Texture))
-                    if (embedded != null)
-                        using (var decoded = new Bitmap(embedded)) return new Bitmap(decoded);
-                string root = Environment.CurrentDirectory;
-                string file = Path.Combine(root, ".sindri-checkout", Current.Texture);
-                if (!File.Exists(file)) file = Path.Combine(root, Current.Texture);
-                if (File.Exists(file))
-                    using (var decoded = new Bitmap(file)) return new Bitmap(decoded);
-            }
-            catch (IOException) { }
-            catch (ArgumentException) { }
-            return null;
         }
 
         private void Add(Bitmap source, Color tone, float relief)
@@ -18317,6 +18410,14 @@ internal static class EditorTheme
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Control, SurfaceStyle> surfaces =
         new System.Runtime.CompilerServices.ConditionalWeakTable<Control, SurfaceStyle>();
 
+    [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)]
+    private static extern int SetWindowTheme(IntPtr handle, string appName, string subIdList);
+
+    internal static void StyleScrollbars(Control control)
+    {
+        if (control.IsHandleCreated) SetWindowTheme(control.Handle, Current.Glass ? "Explorer" : "DarkMode_Explorer", null);
+    }
+
     internal static void ApplySurface(Control control, Color tone)
     {
         control.BackColor = tone;
@@ -18326,6 +18427,7 @@ internal static class EditorTheme
             style = new SurfaceStyle();
             surfaces.Add(control, style);
             control.Paint += PaintControlSurface;
+            if (control is Panel) control.HandleCreated += delegate { StyleScrollbars(control); };
         }
         style.Tone = tone;
         control.Invalidate();
@@ -18339,18 +18441,20 @@ internal static class EditorTheme
         if (button == null)
         {
             PaintSurface(control, e.Graphics, e.ClipRectangle, tone);
+            ChristmasArt.Paint(control, e.Graphics, e.ClipRectangle);
             return;
         }
 
         bool hover = button.Enabled && button.ClientRectangle.Contains(button.PointToClient(Control.MousePosition));
         Rectangle bounds = button.ClientRectangle;
-        if (Current.Glass)
+        if (Current.Glass || Current.Festive)
         {
             PaintInheritedSurface(button, e.Graphics, bounds);
             bool primary = tone == Selected && button.Enabled;
-            GlassFrame(e.Graphics, bounds, primary, hover, button.Capture && hover);
+            if (Current.Glass) GlassFrame(e.Graphics, bounds, primary, hover, button.Capture && hover);
+            else GoldFrame(button, e.Graphics, bounds, primary || hover, hover ? Hover : Input, null, primary);
             DrawControlCaption(e.Graphics, button.Text, button.Font, Rectangle.Inflate(bounds, -4, 0),
-                primary ? Color.White : button.Enabled ? Ink : Muted, StringAlignment.Center, false);
+                primary && Current.Glass ? Color.White : button.Enabled ? Ink : Muted, StringAlignment.Center, false);
             if (button.Focused)
                 ControlPaint.DrawFocusRectangle(e.Graphics, Rectangle.Inflate(bounds, -5, -4), Ink, tone);
             return;
@@ -18418,6 +18522,63 @@ internal static class EditorTheme
         finally { g.Restore(saved); }
     }
 
+    private static GraphicsPath RoundedPath(RectangleF r, float d)
+    {
+        var shape = new GraphicsPath();
+        shape.AddArc(r.Left, r.Top, d, d, 180, 90);
+        shape.AddArc(r.Right - d, r.Top, d, d, 270, 90);
+        shape.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+        shape.AddArc(r.Left, r.Bottom - d, d, d, 90, 90);
+        shape.CloseFigure();
+        return shape;
+    }
+
+    private static readonly Color GoldLine = Color.FromArgb(142, 102, 48);
+
+    // The thin golden frame of the Christmas theme. The red fill marks the most important button.
+    internal static void GoldFrame(Control owner, Graphics g, Rectangle area, bool lit, Color fill, Color? button, bool red)
+    {
+        float scale = EditorUiLayout.ScaleOf(owner), line = (red ? 1.5f : 1.1f) * scale;
+        var r = new RectangleF(area.X + scale, area.Y + scale, area.Width - 2 * scale - 1, area.Height - 2 * scale - 1);
+        if (r.Width < 4 || r.Height < 4) return;
+        GraphicsState saved = g.Save();
+        try
+        {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (GraphicsPath shape = RoundedPath(r, Math.Min(9 * scale, Math.Min(r.Width, r.Height) * .7f)))
+            using (var rim = new Pen(lit ? Accent : GoldLine, line))
+            {
+                if (red || fill == Selected || fill == Hover)
+                    using (var wash = new LinearGradientBrush(RectangleF.Inflate(r, 1, 1),
+                        red ? (fill == Hover ? Color.FromArgb(188, 26, 28) : Color.FromArgb(152, 12, 16)) : ControlPaint.Light(fill, .12f),
+                        red ? Color.FromArgb(84, 3, 7) : ControlPaint.Dark(fill, .02f), 90f))
+                        g.FillPath(wash, shape);
+                else
+                {
+                    GraphicsState clip = g.Save();
+                    g.SetClip(shape, CombineMode.Intersect);
+                    PaintSurface(owner, g, area, fill);
+                    g.Restore(clip);
+                }
+                if (button.HasValue)
+                {
+                    float divider = SlateFrame.Inset(owner, area).Right - SlateFrame.ButtonWidthFor(owner);
+                    if (button.Value != Input)
+                    {
+                        GraphicsState clip = g.Save();
+                        g.SetClip(shape, CombineMode.Intersect);
+                        using (var brush = new SolidBrush(button.Value))
+                            g.FillRectangle(brush, RectangleF.FromLTRB(divider, r.Top, r.Right, r.Bottom));
+                        g.Restore(clip);
+                    }
+                    using (var split = new Pen(GoldLine, scale)) g.DrawLine(split, divider, r.Top, divider, r.Bottom);
+                }
+                g.DrawPath(rim, shape);
+            }
+        }
+        finally { g.Restore(saved); }
+    }
+
     internal static void PaintSurface(Control control, Graphics graphics, Rectangle area, Color tone)
     {
         if (area.Width <= 0 || area.Height <= 0) return;
@@ -18439,7 +18600,7 @@ internal static class EditorTheme
             }
             return;
         }
-        if (stone.Value.Paint(control, graphics, area, tone)) return;
+        if (Stone.Paint(control, graphics, area, tone)) return;
         using (var brush = new SolidBrush(tone)) graphics.FillRectangle(brush, area);
     }
     internal static void PaintInheritedSurface(Control control, Graphics graphics, Rectangle area)
@@ -18450,6 +18611,7 @@ internal static class EditorTheme
             if (surfaces.TryGetValue(parent, out style))
             {
                 PaintSurface(control, graphics, area, style.Tone);
+                ChristmasArt.Paint(control, graphics, area);
                 return;
             }
             if (parent.BackColor.A == 255)
@@ -18504,6 +18666,11 @@ internal static class EditorTheme
         int enabled = Current.Glass ? 0 : 1;
         if (DwmSetWindowAttribute(window, 20, ref enabled, sizeof(int)) != 0)
             DwmSetWindowAttribute(window, 19, ref enabled, sizeof(int));
+        // Windows 11 can color the caption. -1 is the color that Windows chooses.
+        int caption = Current.Festive ? ColorTranslator.ToWin32(Input) : -1;
+        int text = Current.Festive ? ColorTranslator.ToWin32(Current.DefaultInk) : -1;
+        DwmSetWindowAttribute(window, 35, ref caption, sizeof(int));
+        DwmSetWindowAttribute(window, 36, ref text, sizeof(int));
     }
 
     [DllImport("dwmapi.dll")]
@@ -18516,7 +18683,7 @@ internal static class EditorTheme
 
     internal static void StyleList(Control list)
     {
-        list.BackColor = Input;
+        list.BackColor = list is StoneTreeView ? LayerRow : Input;
         list.ForeColor = Ink;
         if (list is TreeView) ((TreeView)list).BorderStyle = BorderStyle.None;
         if (list is ListBox) ((ListBox)list).BorderStyle = BorderStyle.None;
@@ -18527,7 +18694,7 @@ internal static class EditorTheme
         bool selected = node == tree.SelectedNode;
         var bounds = Rectangle.FromLTRB(row.X, row.Top, tree.ClientSize.Width, row.Bottom);
         if (bounds.Width <= 0) return;
-        PaintSurface(tree, graphics, bounds, selected ? Surface : Input);
+        PaintSurface(tree, graphics, bounds, selected == Current.Festive ? Input : Surface);
         var layer = node.Tag as EditorLayer;
         DrawControlCaption(graphics, node.Text, tree.Font, bounds, layer != null && !layer.IsVisible ? Muted : Ink,
             StringAlignment.Near, false);
@@ -18560,6 +18727,18 @@ internal static class EditorTheme
         {
             Color tone = e.ToolStrip is MenuStrip || e.ToolStrip is StatusStrip ? Input : Surface;
             PaintSurface(e.ToolStrip, e.Graphics, e.AffectedBounds, tone);
+            if (!(e.ToolStrip is StatusStrip)) ChristmasArt.Paint(e.ToolStrip, e.Graphics, e.AffectedBounds);
+        }
+
+        protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e)
+        {
+            if (!Current.Festive || !(e.ToolStrip is StatusStrip))
+            {
+                base.OnRenderToolStripBorder(e);
+                return;
+            }
+            using (var line = new SolidBrush(GoldLine))
+                e.Graphics.FillRectangle(line, 0, 0, e.ToolStrip.Width, EditorUiLayout.Pixels(e.ToolStrip, 1));
         }
 
         protected override void OnRenderImageMargin(ToolStripRenderEventArgs e)
@@ -18582,7 +18761,10 @@ internal static class EditorTheme
                 // ToolStrip renders in item coordinates; align the stone with the full menu bar.
                 e.Graphics.TranslateTransform(-bounds.X, -bounds.Y);
                 Color fill = e.Item.Pressed ? Selected : e.Item.Selected ? Hover : Input;
-                SlateFrame.Draw(e.ToolStrip, e.Graphics, Rectangle.Inflate(bounds, -1, 0), e.Item.Selected || e.Item.Pressed,
+                var bar = e.ToolStrip as CenteredUpdateMenuStrip;
+                if (Current.Festive && bar != null && bar.IsUpdate(e.Item))
+                    GoldFrame(bar, e.Graphics, bounds, true, fill, null, true);
+                else SlateFrame.Draw(e.ToolStrip, e.Graphics, Rectangle.Inflate(bounds, -1, 0), e.Item.Selected || e.Item.Pressed,
                     fill, null);
             }
             finally { e.Graphics.Restore(state); }
@@ -18593,6 +18775,20 @@ internal static class EditorTheme
             e.TextColor = Current.Glass && e.Item.Pressed && e.ToolStrip is MenuStrip ? Color.White :
                 e.Item.Enabled ? Ink : Muted;
             base.OnRenderItemText(e);
+        }
+
+        protected override void OnRenderItemImage(ToolStripItemImageRenderEventArgs e)
+        {
+            if (!Current.Festive || e.Item.Enabled || e.Image == null)
+            {
+                base.OnRenderItemImage(e);
+                return;
+            }
+            using (var faded = new ImageAttributes())
+            {
+                faded.SetColorMatrix(new ColorMatrix { Matrix33 = .4f });
+                e.Graphics.DrawImage(e.Image, e.ImageRectangle, 0, 0, e.Image.Width, e.Image.Height, GraphicsUnit.Pixel, faded);
+            }
         }
 
         protected override void OnRenderItemCheck(ToolStripItemImageRenderEventArgs e)
@@ -18809,9 +19005,6 @@ internal sealed class StoneComboBox : ComboBox
 
 internal sealed class StoneChoiceBox : Panel
 {
-    [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)]
-    private static extern int SetWindowTheme(IntPtr handle, string appName, string subIdList);
-
     private readonly StoneListBox list = new StoneListBox {
         Dock = DockStyle.Fill, IntegralHeight = false, InheritSurface = true, Margin = Padding.Empty
     };
@@ -18841,7 +19034,7 @@ internal sealed class StoneChoiceBox : Panel
 
     internal void RefreshScrollTheme()
     {
-        if (list.IsHandleCreated) SetWindowTheme(list.Handle, EditorTheme.Current.Glass ? "Explorer" : "DarkMode_Explorer", null);
+        EditorTheme.StyleScrollbars(list);
     }
 
     internal ListBox.ObjectCollection Items { get { return list.Items; } }
@@ -18852,6 +19045,154 @@ internal sealed class StoneChoiceBox : Panel
     {
         add { list.SelectedIndexChanged += value; }
         remove { list.SelectedIndexChanged -= value; }
+    }
+}
+
+// The artwork of the Christmas theme. It lies behind the controls and gives way to them.
+internal static class ChristmasArt
+{
+    private const float Detail = 1.5f; // The artwork is stored one and a half times as large as it is designed.
+    private static readonly Rectangle LeftGarland = new Rectangle(0, 160, 216, 90), RightGarland = new Rectangle(0, 0, 822, 150),
+        Corner = new Rectangle(226, 160, 351, 500), Tree = new Rectangle(587, 160, 354, 594);
+    private static readonly Lazy<Bitmap> sheet = new Lazy<Bitmap>(() => EditorTheme.ReadArtwork("Christmas.png"));
+    private static readonly Dictionary<Rectangle, Bitmap> scaled = new Dictionary<Rectangle, Bitmap>();
+
+    private static void Draw(Graphics graphics, Rectangle source, Rectangle target, Rectangle area)
+    {
+        if (target.Width < 1 || target.Height < 1 || !target.IntersectsWith(area)) return;
+        Bitmap picture;
+        if (!scaled.TryGetValue(source, out picture) || picture.Size != target.Size)
+        {
+            if (picture != null) picture.Dispose();
+            scaled[source] = picture = new Bitmap(target.Width, target.Height, PixelFormat.Format32bppPArgb);
+            using (Graphics g = Graphics.FromImage(picture))
+            using (var edges = new ImageAttributes())
+            {
+                edges.SetWrapMode(WrapMode.TileFlipXY);
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                g.DrawImage(sheet.Value, new Rectangle(Point.Empty, target.Size), source.X, source.Y, source.Width, source.Height,
+                    GraphicsUnit.Pixel, edges);
+            }
+        }
+        Rectangle part = Rectangle.Intersect(target, area);
+        graphics.DrawImage(picture, part, part.X - target.X, part.Y - target.Y, part.Width, part.Height, GraphicsUnit.Pixel);
+    }
+
+    private static Size Scale(Rectangle source, float scale)
+    {
+        return new Size((int)Math.Round(source.Width / Detail * scale), (int)Math.Round(source.Height / Detail * scale));
+    }
+
+    internal static void Paint(Control control, Graphics graphics, Rectangle area)
+    {
+        if (!EditorTheme.Current.Festive || sheet.Value == null) return;
+        var window = control.FindForm() as SindriWindow;
+        if (window == null) return;
+        Point origin;
+        Size size;
+        EditorTheme.SurfaceGeometry(control, out origin, out size);
+        area.Offset(origin);
+        GraphicsState saved = graphics.Save();
+        try
+        {
+            graphics.TranslateTransform(-origin.X, -origin.Y);
+            Rectangle corner = window.ChristmasCorner();
+            if (corner.IntersectsWith(area)) Draw(graphics, Corner, corner, area);
+            float scale;
+            Rectangle button = window.ChristmasGarland(control, out scale);
+            if (button.IsEmpty) return;
+            int gap = (int)Math.Round(7 * scale);
+            Size left = Scale(LeftGarland, scale), right = Scale(RightGarland, scale);
+            Draw(graphics, LeftGarland, new Rectangle(new Point(button.Left + gap / 2 - left.Width, 0), left), area);
+            Draw(graphics, RightGarland, new Rectangle(new Point(button.Right + gap, 0), right), area);
+        }
+        finally { graphics.Restore(saved); }
+    }
+
+    internal static Rectangle CornerBounds(int width, int bottom, int railContent, int optionContent)
+    {
+        float scale = width * Detail / Corner.Width;
+        Size size = Scale(Corner, scale);
+        int top = bottom - size.Height;
+        // The branch may reach up beside the tool settings, but the rest needs the space below them.
+        int slide = Math.Max(0, Math.Max(railContent - top, optionContent - (top + (int)(122 * scale))));
+        return slide > size.Height * 7 / 10 ? Rectangle.Empty : new Rectangle(0, top + slide, size.Width, size.Height);
+    }
+
+    internal static Rectangle PaintTree(Control list, Graphics graphics, Rectangle free)
+    {
+        if (!EditorTheme.Current.Festive || sheet.Value == null) return Rectangle.Empty;
+        // Steps of eight pixels keep the picture steady while the window changes size.
+        float scale = Math.Min(list.ClientSize.Width * Detail / Tree.Width, free.Height / 8 * 8 * Detail / (Tree.Height - 30));
+        if (scale < .4f * EditorUiLayout.ScaleOf(list)) return Rectangle.Empty;
+        Size size = Scale(Tree, scale);
+        var target = new Rectangle((list.ClientSize.Width - size.Width) / 2, free.Bottom - size.Height, size.Width, size.Height);
+        Draw(graphics, Tree, target, free);
+        return target;
+    }
+}
+
+internal sealed partial class SindriWindow
+{
+    private Rectangle christmasCorner;
+
+    private static Rectangle WindowBounds(Control control)
+    {
+        Point origin;
+        Size size;
+        EditorTheme.SurfaceGeometry(control, out origin, out size);
+        return new Rectangle(origin, control.Size);
+    }
+
+    internal Rectangle ChristmasCorner()
+    {
+        if (toolRail == null || toolOptions == null || !toolRail.Parent.Visible) return Rectangle.Empty;
+        Rectangle rail = WindowBounds(toolRail.Parent), options = WindowBounds(toolOptions);
+        int railContent = toolRail.Height, optionContent = 0;
+        foreach (Control option in toolOptionList.Controls)
+            if (option.Visible) optionContent = Math.Max(optionContent, option.Bottom);
+        Rectangle corner = ChristmasArt.CornerBounds(options.Right - rail.Left, rail.Height, railContent, optionContent);
+        if (!corner.IsEmpty) corner.Offset(rail.Location);
+        return corner;
+    }
+
+    private void MoveChristmasCorner()
+    {
+        if (!EditorTheme.Current.Festive || toolRail == null || toolRail.Parent == null) return;
+        Rectangle corner = ChristmasCorner();
+        if (corner == christmasCorner) return;
+        christmasCorner = corner;
+        toolRail.Parent.Invalidate(true);
+        toolOptions.Invalidate(true);
+    }
+
+    // The garland hangs from the menu bar in front of the document tabs, on both sides of the Update button.
+    internal Rectangle ChristmasGarland(Control control, out float scale)
+    {
+        scale = 1;
+        var bar = MainMenuStrip as CenteredUpdateMenuStrip;
+        if (bar == null || layerTree.Parent == null) return Rectangle.Empty;
+        int side = ClientSize.Width;
+        for (Control panel = layerTree; panel != this && panel != null; panel = panel.Parent)
+            if (panel.Dock == DockStyle.Right) side = WindowBounds(panel).Left;
+        if (control != bar && WindowBounds(control).Left >= side) return Rectangle.Empty;
+        Rectangle button = bar.UpdateArea;
+        float ui = EditorUiLayout.ScaleOf(bar);
+        scale = Math.Min(1.15f * ui, (bar.Height + EditorUiLayout.Pixels(bar, 31)) / 100f);
+        scale = Math.Max(.6f * ui, Math.Min(scale, (side - button.Right) / 560f));
+        return button;
+    }
+}
+
+// Windows draws disabled labels with an engraved effect that is hard to read on a dark surface.
+internal sealed class QuietLabel : Label
+{
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        if (Enabled) base.OnPaint(e);
+        else TextRenderer.DrawText(e.Graphics, Text, Font, Point.Empty, Color.FromArgb((EditorTheme.Ink.R + EditorTheme.Surface.R) / 2,
+            (EditorTheme.Ink.G + EditorTheme.Surface.G) / 2, (EditorTheme.Ink.B + EditorTheme.Surface.B) / 2));
     }
 }
 
@@ -18881,6 +19222,11 @@ internal static class SlateFrame
             EditorTheme.GlassFrame(graphics, bounds, fill == EditorTheme.Selected, lit || fill == EditorTheme.Hover, false);
             if (button.HasValue)
                 using (var line = new Pen(EditorTheme.Edge)) graphics.DrawLine(line, divider, inset.Top, divider, inset.Bottom);
+            return;
+        }
+        if (EditorTheme.Current.Festive)
+        {
+            EditorTheme.GoldFrame(owner, graphics, bounds, lit, fill, button, false);
             return;
         }
         GraphicsState drawing = graphics.Save();
@@ -19227,7 +19573,8 @@ internal static class SlateCheckmark
             graphics.ScaleTransform(bounds.Width / (float)Size, bounds.Height / (float)Size);
             const int x = 0, y = 0;
             using (var pen = new Pen(!enabled ? EditorTheme.Muted : EditorTheme.Current.Glass ?
-                (highlighted ? EditorTheme.Ink : Color.White) : Color.FromArgb(176, 222, 250), 1.65f))
+                (highlighted ? EditorTheme.Ink : Color.White) : EditorTheme.Current.Festive ? EditorTheme.Current.DefaultInk :
+                Color.FromArgb(176, 222, 250), 1.65f))
             {
                 pen.StartCap = pen.EndCap = LineCap.Round;
                 pen.LineJoin = LineJoin.Round;
@@ -19333,6 +19680,7 @@ internal sealed class StoneTreeView : TreeView
     private const int SetImageList = 0x1109, StateImages = 2;
     private ImageList checkmarks, scaledCheckmarks;
     private InterfaceTheme checkmarkTheme;
+    private Rectangle christmasTree;
     private TreeNode layerDropNode;
     private bool layerDropAbove;
 
@@ -19474,7 +19822,13 @@ internal sealed class StoneTreeView : TreeView
             bottom = row.Bottom;
         }
         if (bottom < area.Bottom)
-            EditorTheme.PaintSurface(this, graphics, Rectangle.FromLTRB(area.Left, Math.Max(0, bottom), area.Right, area.Bottom), EditorTheme.Input);
+        {
+            var rest = Rectangle.FromLTRB(area.Left, Math.Max(0, bottom), area.Right, area.Bottom);
+            EditorTheme.PaintSurface(this, graphics, rest, EditorTheme.LayerRow);
+            Rectangle tree = ChristmasArt.PaintTree(this, graphics, rest);
+            // The picture has moved, so the parts that Windows did not ask for are out of date too.
+            if (tree != christmasTree) { christmasTree = tree; Invalidate(); }
+        }
         if (layerDropNode != null && layerDropNode.TreeView == this)
         {
             Rectangle row = layerDropNode.Bounds;
@@ -19585,6 +19939,9 @@ internal sealed class StoneListBox : ListBox
         Color ink = EditorTheme.Ink;
         Color bright = EditorTheme.Current.Glass ? EditorTheme.Accent : ControlPaint.Light(ink, 0.32f);
         Rectangle bounds = Rectangle.Inflate(row, -4, 0);
+        if (EditorTheme.Current.Festive && row.Height > 0)
+            using (var wash = new LinearGradientBrush(row, Color.FromArgb(142, 98, 32), Color.FromArgb(84, 54, 16), 90f))
+                graphics.FillRectangle(wash, row);
         const TextFormatFlags flags = TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis |
             TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine;
         FontStyle style = Font.Style | FontStyle.Bold;
@@ -19601,7 +19958,7 @@ internal sealed class StoneListBox : ListBox
     private void PaintRows(Graphics graphics)
     {
         Rectangle client = ClientRectangle;
-        if (InheritSurface) EditorTheme.PaintInheritedSurface(this, graphics, client);
+        if (InheritSurface && !EditorTheme.Current.Festive) EditorTheme.PaintInheritedSurface(this, graphics, client);
         else EditorTheme.PaintSurface(this, graphics, client, EditorTheme.Input);
         for (int i = Math.Max(0, TopIndex); i < Items.Count; i++)
         {
@@ -19684,6 +20041,7 @@ internal sealed class EditorTabs : TabControl
     protected override void OnPaint(PaintEventArgs paint)
     {
         EditorTheme.PaintSurface(this, paint.Graphics, paint.ClipRectangle, EditorTheme.Edge);
+        ChristmasArt.Paint(this, paint.Graphics, paint.ClipRectangle);
         for (int i = 0; i < TabCount; i++)
             DrawTab(paint.Graphics, GetTabRect(i), i);
     }
@@ -19824,7 +20182,7 @@ internal sealed partial class SindriWindow
     {
         private float artworkScale = 1f;
         private Color artworkColor = EditorTheme.Ink;
-        private bool glass = EditorTheme.Current.Glass;
+        private InterfaceTheme theme = EditorTheme.Current;
         internal ToolArtworkButton(string caption, Bitmap artwork) : base(caption, artwork) { }
 
         internal void RefreshArtworkColor() { ScaleArtwork(artworkScale); }
@@ -19832,8 +20190,8 @@ internal sealed partial class SindriWindow
         internal void ScaleArtwork(float factor)
         {
             Color tint = EditorTheme.Ink;
-            if (artworkScale == factor && artworkColor == tint && glass == EditorTheme.Current.Glass) return;
-            glass = EditorTheme.Current.Glass;
+            if (artworkScale == factor && artworkColor == tint && theme == EditorTheme.Current) return;
+            theme = EditorTheme.Current;
             Bitmap next = EditorGlyph.Create((CanvasTool)Tag, factor);
             Image previous = Image;
             Image = next;
@@ -19934,7 +20292,7 @@ internal sealed partial class SindriWindow
         internal static Bitmap Create(CanvasTool tool, float factor = 1f)
         {
             int width = Math.Max(1, (int)Math.Round(39 * factor)), height = Math.Max(1, (int)Math.Round(36 * factor));
-            if (EditorTheme.Current.Glass) return DrawVector(tool, width, height);
+            if (EditorTheme.Current.Glass || EditorTheme.Current.Festive) return DrawVector(tool, width, height);
             if (tool == CanvasTool.Smudge || tool == CanvasTool.Slice || tool == CanvasTool.Crop) return DrawVector(tool, width, height, BlankToolTile.Value);
             Bitmap sheet = Artwork.Value;
             int index = ArtworkIndex(tool);
@@ -20363,7 +20721,7 @@ internal sealed class PsdFile : IDisposable
         Rectangle area = bitmap == null ? Rectangle.Empty : SindriWindow.LayerAlphaBounds(bitmap);
         int[] pixels = area.IsEmpty ? new int[0] : SelectionPixels.Read(bitmap, area);
         var planes = new byte[4][];
-        System.Threading.Tasks.Parallel.For(0, 4, i => { planes[i] = Compress(Plane(pixels, 24 - 8 * i), area.Width, area.Height); });
+        PixelWork.For(0, 4, i => { planes[i] = Compress(Plane(pixels, 24 - 8 * i), area.Width, area.Height); });
         for (int i = 0; i < 4; i++) { record.Ids.Add((short)(i - 1)); record.Planes.Add(planes[i]); }
         if (area.IsEmpty) return;
         area.Offset(location);
@@ -20437,7 +20795,7 @@ internal sealed class PsdFile : IDisposable
         int channels = transparent ? 4 : 3;
         var counts = new byte[channels][];
         var rows = new byte[channels][];
-        System.Threading.Tasks.Parallel.For(0, channels, i =>
+        PixelWork.For(0, channels, i =>
         {
             rows[i] = PackRows(Plane(pixels, i == 3 ? 24 : 16 - 8 * i), size.Width, size.Height, out counts[i]);
         });
@@ -21081,7 +21439,7 @@ internal sealed class PsdFile : IDisposable
         RasterTransform.Validate(record.Area.Size);
         int colors = mode == 3 || mode == 9 ? 3 : mode == 4 ? 4 : 1;
         var planes = new byte[colors + 1][];
-        System.Threading.Tasks.Parallel.For(0, record.Ids.Count, i =>
+        PixelWork.For(0, record.Ids.Count, i =>
         {
             int id = record.Ids[i] == -1 ? colors : record.Ids[i];
             if (id >= 0 && id <= colors && (id < colors || record.Ids[i] == -1)) planes[id] = Unpack(record.Planes[i], record.Area.Size, id < colors);
@@ -21237,7 +21595,7 @@ internal sealed class PsdFile : IDisposable
         {
             // Colors are stored as light intensity. Opacity and masks are plain fractions.
             var bytes = new byte[raw.Length / 4];
-            System.Threading.Tasks.Parallel.For(0, 16, part =>
+            PixelWork.For(0, 16, part =>
             {
                 var number = new byte[4];
                 for (int i = (int)((long)bytes.Length * part / 16), end = (int)((long)bytes.Length * (part + 1) / 16); i < end; i++)
