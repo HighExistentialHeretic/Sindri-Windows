@@ -1313,6 +1313,7 @@ internal sealed partial class SindriWindow
     private static readonly int[] ColorSampleSizes = { 1, 3, 5, 11, 31, 51, 101 };
     private int wandSampleSizeIndex, eyedropperSampleSizeIndex;
     private bool eyedropperAllLayers = true;
+    private bool fillContiguous = true, fillAllLayers;
     private bool selecting;
     private PointF selectionStart;
     private CanvasTool ActiveTool { get { return (CanvasTool)selectionTools.SelectedIndex; } }
@@ -2928,7 +2929,8 @@ internal sealed partial class SindriWindow
                 ? "Type now, click to reposition, Ctrl+Enter to apply"
                 : "Drag to mark a text box or click to place text. Double-click text to edit";
             case CanvasTool.Eyedropper: return "Click or drag to sample a color";
-            case CanvasTool.Bucket: return "Paint bucket tolerance " + fillTolerance;
+            case CanvasTool.Bucket: return "Paint bucket tolerance " + fillTolerance +
+                (fillAllLayers ? ". Fills the visible layer you click" : ". Fills the current layer");
             case CanvasTool.Gradient: return (gradientShape == GradientShape.Linear ? "Drag from the first color to the last" :
                 "Drag outward from the center") + ". Hold Shift for level, upright or diagonal";
             case CanvasTool.Polygon: return "Click vertices, then Enter to draw";
@@ -3095,6 +3097,32 @@ internal sealed partial class SindriWindow
         return end < -size ? (-size - start) / (end - start) : 1;
     }
 
+    // Fills the layer that can be seen at the pixel, also when another layer is selected.
+    // Everything visible decides where the fill stops, so an outline on one layer can hold a fill on another.
+    private void FillVisibleLayer(Point pixel)
+    {
+        SyncTextLayers();
+        // A faint edge of a layer in front must not take the click from what is plainly visible behind it.
+        EditorLayer target = VisibleLayerAt(layers, pixel, 64, true) ?? VisibleLayerAt(layers, pixel, 1, true);
+        bool empty = target == null;
+        if (empty)
+        {
+            target = activeLayer;
+            if (!RasterEditable()) return;
+        }
+        if (target.IsLocked) { status.Text = "The layer \"" + target.Name + "\" is locked."; return; }
+        if (target.Raster == null) { status.Text = "The layer \"" + target.Name + "\" is text and cannot be filled."; return; }
+        using (Bitmap visible = LayerCompositor.Render(canvasSize, layers))
+            if (!DrawingPixels.Bucket(target.Raster, selection, pixel, foreground, fillTolerance, drawingOpacity, fillContiguous,
+                visible, !empty)) return;
+        dirty = true;
+        BitmapRevision.MarkChanged(target.Raster);
+        RecordEdit(EditName(ActiveTool.ToString()));
+        RenderLayers();
+        UpdateStatus();
+        if (target != activeLayer) status.Text = "Filled the layer \"" + target.Name + "\".";
+    }
+
     private void BeginDrawing(PointF imagePoint, Point pixel, Keys modifiers)
     {
         // Keep the gesture fixed even if Alt is released before the mouse button.
@@ -3103,6 +3131,11 @@ internal sealed partial class SindriWindow
             UpdateEyedropperSample(pixel, imagePoint);
             samplingColor = drawingDrag = true;
             preview.Capture = true;
+            return;
+        }
+        if (ActiveTool == CanvasTool.Bucket && fillAllLayers && !editingMask)
+        {
+            FillVisibleLayer(pixel);
             return;
         }
         if (activeLayer != null && !activeLayer.IsVisible)
@@ -3121,7 +3154,7 @@ internal sealed partial class SindriWindow
         switch (ActiveTool)
         {
             case CanvasTool.Bucket:
-                FinishDrawing(DrawingPixels.Bucket(Image, selection, pixel, foreground, fillTolerance, drawingOpacity));
+                FinishDrawing(DrawingPixels.Bucket(Image, selection, pixel, foreground, fillTolerance, drawingOpacity, fillContiguous));
                 return;
             case CanvasTool.Polygon:
                 int count = drawingPoints.Count;
@@ -4637,10 +4670,19 @@ internal static class DrawingPixels
         return distance >= outer ? (byte)0 : (byte)Math.Round(255 * Math.Min(1, (outer - distance) / (outer - inner)));
     }
 
-    internal static bool Bucket(Bitmap image, PixelSelection selection, Point seed, Color color, int tolerance, int opacity)
+    // The visible picture decides which pixels match when it is given. Then onlyContent keeps the fill inside what the layer already shows.
+    internal static bool Bucket(Bitmap image, PixelSelection selection, Point seed, Color color, int tolerance, int opacity,
+        bool contiguous = true, Bitmap visible = null, bool onlyContent = false)
     {
-        PixelSelection region = PixelSelection.Wand(image, seed, tolerance, selection);
+        PixelSelection region = PixelSelection.Wand(visible ?? image, seed, tolerance, selection, contiguous);
         Rectangle area = region.Bounds;
+        if (area.Width <= 0 || area.Height <= 0) return false;
+        if (onlyContent)
+        {
+            int[] content = SelectionPixels.Read(image, area);
+            return Apply(image, selection, area, (x, y) => (uint)content[(y - area.Top) * area.Width + x - area.Left] >> 24 == 0 ? 0 :
+                region.Coverage[y * region.Width + x], (x, y) => color.ToArgb(), opacity, false);
+        }
         return Apply(image, selection, area, (x, y) => region.Coverage[y * region.Width + x], (x, y) => color.ToArgb(), opacity, false);
     }
 
@@ -8344,7 +8386,7 @@ internal sealed partial class SindriWindow
         return CreateInspector();
     }
 
-    private EditorLayer VisibleLayerAt(List<EditorLayer> stack, Point pixel)
+    private EditorLayer VisibleLayerAt(List<EditorLayer> stack, Point pixel, int leastAlpha = 1, bool insideGroups = false)
     {
         var region = new Rectangle(pixel, new Size(1, 1));
         for (int i = stack.Count - 1; i >= 0; i--)
@@ -8354,14 +8396,14 @@ internal sealed partial class SindriWindow
             if (layer.Raster != null && layer.Mask == null && layer.Opacity == 100 && layer.Raster.Size == canvasSize)
             {
                 lock (layer.Raster)
-                    if (layer.Raster.GetPixel(pixel.X, pixel.Y).A != 0) return layer;
+                    if (layer.Raster.GetPixel(pixel.X, pixel.Y).A >= leastAlpha) return layer;
                 continue;
             }
             // Use the compositor for masks, group opacity and actual text coverage.
             using (Bitmap sample = LayerCompositor.Render(canvasSize, new[] { layer }, region: region))
-                if (sample.GetPixel(0, 0).A == 0) continue;
-            if (!layer.IsGroup || layer == activeLayer) return layer;
-            return VisibleLayerAt(layer.Children, pixel);
+                if (sample.GetPixel(0, 0).A < leastAlpha) continue;
+            if (!layer.IsGroup || layer == activeLayer && !insideGroups) return layer;
+            return VisibleLayerAt(layer.Children, pixel, leastAlpha, insideGroups);
         }
         return null;
     }
@@ -12098,6 +12140,7 @@ internal sealed partial class SindriWindow
             writer.Write((int)gradientShape); writer.Write(gradientColors); writer.Write(gradientReversed);
             writer.Write(customGradient.Length);
             foreach (GradientStop stop in customGradient) { writer.Write(stop.Position); writer.Write(stop.Color.ToArgb()); }
+            writer.Write(fillContiguous); writer.Write(fillAllLayers);
             return stream.ToArray();
         }
     }
@@ -12163,6 +12206,8 @@ internal sealed partial class SindriWindow
                 }
                 customGradient = stops;
             }
+            fillContiguous = reader.BaseStream.Position == reader.BaseStream.Length || reader.ReadBoolean();
+            fillAllLayers = reader.BaseStream.Position < reader.BaseStream.Length && reader.ReadBoolean();
             toolSettingsGroup = -1;
             if (tool >= 0 && tool < selectionTools.Items.Count) selectionTools.SelectedIndex = tool;
             SwitchToolSettings();
@@ -16726,6 +16771,9 @@ internal sealed partial class SindriWindow
         AddNumberOption("Tolerance", 0, 255, () => wandTolerance, value => wandTolerance = value, tool => tool == CanvasTool.Wand);
         AddToggleOption("Contiguous", () => wandContiguous, value => wandContiguous = value, tool => tool == CanvasTool.Wand);
         AddNumberOption("Tolerance", 0, 255, () => fillTolerance, value => fillTolerance = value, tool => tool == CanvasTool.Bucket);
+        AddToggleOption("Contiguous", () => fillContiguous, value => fillContiguous = value, tool => tool == CanvasTool.Bucket);
+        AddToolChoice("Layer", new[] { "Current Layer", "All Layers" }, null,
+            () => fillAllLayers ? 1 : 0, value => fillAllLayers = value == 1, tool => tool == CanvasTool.Bucket);
         AddToggleOption("Fill shape", () => fillShapes, value => fillShapes = value,
             tool => IsShapeTool(tool) && tool != CanvasTool.Line);
 
@@ -17722,7 +17770,7 @@ internal sealed class ScreenCover : IDisposable
 internal sealed class CenteredUpdateMenuStrip : MenuStrip
 {
     private ToolStripItem update, previous;
-    private readonly ToolStripLabel counter = new ToolStripLabel("#17") {
+    private readonly ToolStripLabel counter = new ToolStripLabel("#18") {
         Name = "UpdateNumber", ToolTipText = "Installed update", AccessibleName = "Installed update number"
     };
 
