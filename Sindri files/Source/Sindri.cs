@@ -743,7 +743,7 @@ internal sealed partial class SindriWindow : EditorScaledForm, IMessageFilter
             "Ctrl + Enter   —   Apply text from the sidebar (Enter adds a line)",
             "Text tool + drag   —   Mark a box for wrapped text",
             "Alt + click   —   Sample a color with Brush, Pencil or Paint Bucket",
-            "Alt + right-drag left or right   —   Resize Brush, Line, Rectangle, Ellipse or Polygon",
+            "Alt + right-drag left or right   —   Change the size of the Eraser, Brush, Pencil and every other tool with a size",
             "Alt + left-drag   —   Sample colors with Brush, Pencil or Paint Bucket",
             "Delete   —   Delete the selected layer when Layers has focus",
             "Delete   —   Delete selected slices in Slice Select mode",
@@ -1213,12 +1213,13 @@ internal sealed partial class SindriWindow : EditorScaledForm, IMessageFilter
         bool sampling = TemporaryEyedropper(modifiers);
         preview.SetToolFootprint(resizingBrush ? (ActiveTool == CanvasTool.Brush
             ? ToolFootprint.PaintTip(brushDragOrigin, Point.Empty, brushSettings, false, 1)
+            : StrokeToolSelected ? GetToolFootprint(brushDragOrigin, Point.Truncate(brushDragOrigin))
             : ToolFootprint.Round(brushDragOrigin, brushSize)) :
             !sampling && onCanvas && (!bulkRunning || pendingPaintDraft != null) && !preview.SpacePressed && !preview.IsPanning
             ? GetToolFootprint(preview.ImagePoint(cursor), pixel) : default(ToolFootprint));
         string coordinates = onCanvas
             ? string.Format("    |    x {0}, y {1}", pixel.X, pixel.Y) : "";
-        string hint = sampling && ActiveTool == CanvasTool.Brush ? "Left-click to sample a color or right-drag horizontally to resize" :
+        string hint = sampling && IsPaintTool ? "Left-click to sample a color or right-drag horizontally to resize" :
             sampling ? "Eyedropper: click or drag to sample a color" :
             DrawingToolSelected ? DrawingHint() : ActiveTool == CanvasTool.Wand ? "Wand tolerance " + wandTolerance :
             ActiveTool == CanvasTool.MagneticLasso ? magneticLasso != null && magneticLasso.Building ?
@@ -1694,7 +1695,7 @@ internal sealed partial class SindriWindow
         if (e.Button == MouseButtons.Right)
         {
             suppressBrushMenu = false;
-            if ((ActiveTool == CanvasTool.Brush || IsShapeTool(ActiveTool)) && (modifiers & Keys.Alt) != 0 &&
+            if ((StrokeToolSelected || IsShapeTool(ActiveTool)) && (modifiers & Keys.Alt) != 0 &&
                 Image != null && !bulkRunning && !drawingDrag && !preview.SpacePressed && !preview.IsPanning)
             {
                 brushDragOrigin = preview.ImagePoint(e.Location);
@@ -2932,11 +2933,11 @@ internal sealed partial class SindriWindow
                 "Drag outward from the center") + ". Hold Shift for level, upright or diagonal";
             case CanvasTool.Polygon: return "Click vertices, then Enter to draw";
             case CanvasTool.Brush:
-            case CanvasTool.Pencil: return ActivePaintSettings.Size + " px, " + ActivePaintSettings.Opacity + "% opacity. Hold Shift for a straight line";
+            case CanvasTool.Pencil: return ActivePaintSettings.Size + " px, " + ActivePaintSettings.Opacity + "% opacity. Hold Shift for a straight line, or right-drag with Alt to resize";
             case CanvasTool.CloneStamp:
             case CanvasTool.HealingBrush:
                 return retouchSource.HasValue ? "Paint to retouch. Alt-click to sample again." : "Click to sample, then paint.";
-            case CanvasTool.Eraser: return brushSize + " px, " + drawingOpacity + "% opacity. Hold Shift for a straight line";
+            case CanvasTool.Eraser: return brushSize + " px, " + drawingOpacity + "% opacity. Hold Shift for a straight line, or right-drag with Alt to resize";
             case CanvasTool.SpotHealingBrush: return "Paint over a blemish to heal it from nearby pixels";
             case CanvasTool.Smudge:
             case CanvasTool.Dodge:
@@ -17721,7 +17722,7 @@ internal sealed class ScreenCover : IDisposable
 internal sealed class CenteredUpdateMenuStrip : MenuStrip
 {
     private ToolStripItem update, previous;
-    private readonly ToolStripLabel counter = new ToolStripLabel("#16") {
+    private readonly ToolStripLabel counter = new ToolStripLabel("#17") {
         Name = "UpdateNumber", ToolTipText = "Installed update", AccessibleName = "Installed update number"
     };
 
